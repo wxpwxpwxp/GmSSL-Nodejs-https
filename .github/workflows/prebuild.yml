@@ -110,8 +110,20 @@ jobs:
             -e GMSSL_BUILD_DIR=/workspace/gmssl-build \
             "${{ matrix.linux_image }}" \
             bash -euo pipefail -c '
-              export PATH="$NODE_ROOT/bin:$PATH"
-              python3 -m pip install cmake
+              python_with_pip=""
+              for candidate in /opt/python/*/bin/python; do
+                if [[ -x "$candidate" ]] && "$candidate" -m pip --version >/dev/null 2>&1; then
+                  python_with_pip="$candidate"
+                  break
+                fi
+              done
+              if [[ -z "$python_with_pip" ]]; then
+                echo "No manylinux Python interpreter with pip was found." >&2
+                exit 1
+              fi
+              export PYTHON="$python_with_pip"
+              export PATH="$(dirname "$python_with_pip"):$NODE_ROOT/bin:$PATH"
+              python -m pip install cmake
               npm ci --ignore-scripts
               cmake -S gmssl-src -B gmssl-build -DCMAKE_BUILD_TYPE=Release \
                 -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
