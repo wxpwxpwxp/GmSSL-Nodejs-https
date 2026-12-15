@@ -1,0 +1,41 @@
+{
+  "name": "@lxrwwxp/gmssl-nodejs-https",
+  "version": "1.0.0",
+  "description": "Node.js N-API client for GmSSL TLCP/TLS HTTPS",
+  "main": "src/index.js",
+  "types": "index.d.ts",
+  "files": [
+    "index.d.ts",
+    "LICENSE",
+    "NOTICE",
+    "binding.gyp",
+    "native/",
+    "patches/",
+    "prebuilds/",
+    "scripts/",
+    "src/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=12"
+  },
+  "scripts": {
+    "build:native": "node-gyp rebuild",
+    "build:prebuild": "node scripts/build-prebuild.js",
+    "install": "node scripts/check-prebuild.js",
+    "merge:prebuilds": "node scripts/merge-prebuilds.js",
+    "start": "node examples/request.js",
+    "start:axios": "node examples/axios.js",
+    "start:cli": "node src/server.js",
+    "test": "node --test && npm run test:types",
+    "test:types": "tsc --noEmit --strict --target ES2019 --module commonjs --moduleResolution node test/types.test.ts",
+    "verify:prebuilds": "node scripts/verify-prebuilds.js",
+    "prepack": "node scripts/verify-prebuilds.js"
+  },
+  "devDependencies": {
+    "node-gyp": "^11.4.2",
+    "typescript": "^4.9.5"
+  },
+  "author": "",
+  "license": "Apache-2.0"
+}

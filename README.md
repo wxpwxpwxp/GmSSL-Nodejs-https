@@ -1,0 +1,190 @@
+# Node.js GmSSL TLCP/TLS addon
+
+This project exposes an asynchronous Node.js client API backed by the GmSSL C TLS stack. It supports:
+
+| Profile | Protocol | Cipher suite |
+| --- | --- | --- |
+| `tlcp` | TLCP 1.1 | `TLS_ECC_SM4_CBC_SM3` (`E0 13`) |
+| `tls12` | TLS 1.2 | `TLS_ECDHE_SM4_CBC_SM3` (`E0 11`) |
+| `tls13` | TLS 1.3 | `TLS_SM4_GCM_SM3` (`00 C6`) |
+
+The client uses the selected suite only. It requires trusted CA certificates and verifies the peer certificate against `serverName` (which defaults to `host`); certificate verification cannot be disabled through this API.
+
+## Runtime platforms and prebuilds
+
+- Node.js 12 or later. The addon uses N-API version 1 so the binary is independent of the Node.js module ABI.
+- Prebuilt targets: Windows x86 (`ia32`), x64, ARM64; Linux x64 and ARM64 (glibc 2.28+, not musl); macOS x64 and ARM64.
+- The package loader first selects `prebuilds/<platform>-<arch>/gmssl_tls.node`, then falls back to a local `node-gyp` build.
+- A matching prebuild avoids requiring a compiler or GmSSL development files when installing the npm package.
+- Linux prebuilds are built against a glibc 2.28 baseline. Kylin and other Linux distributions can use them when they run glibc 2.28 or later on x64 or ARM64; musl-based distributions and LoongArch are not included.
+
+Node.js 12 is end-of-life; use a supported Node.js release for production deployments.
+
+## Building
+
+Building from source requires Node.js, npm, Python, a C++17 toolchain, CMake,
+and a static GmSSL library built for the target OS and architecture. The
+default GmSSL paths are `D:\GmSSL\include` and
+`D:\GmSSL\build64-static\bin\Release\gmssl.lib` on Windows.
+
+The feature macros in `binding.gyp` must match those used to build GmSSL
+because they affect public structure layouts. The prebuild workflow checks out
+the pinned GmSSL revision, applies the project compatibility patch, builds the
+static library, and compiles each target in the matrix. Linux targets are built
+and smoke-tested in manylinux 2.28 containers to keep their glibc requirement
+compatible with older distributions.
+
+For a local native build:
+
+```powershell
+npm ci
+npx node-gyp rebuild -- -Dgmssl_root=D:/GmSSL -Dgmssl_build_dir=D:/GmSSL/build64-static
+```
+
+To build and stage a single target, first build its GmSSL static library, then
+set `GMSSL_ROOT`, `GMSSL_BUILD_DIR`, `PREBUILD_PLATFORM`, and `PREBUILD_ARCH`
+and run `npm run build:prebuild`. For example, the GitHub Actions workflow
+builds the seven supported targets and packages them into an npm tarball. The
+`prepack` check intentionally prevents publishing a package missing any
+prebuild. Download the `npm-package` workflow artifact and publish that tarball
+with `npm publish <tarball-path>`.
+
+The GMCRT test certificates use an empty `BasicConstraints` sequence in the
+leaf certificates and a 20-year validity for their CA certificates. The
+compatibility patch accepts that encoding and allows the longer validity only
+for the two GMCRT test CA certificates identified by their SHA-256
+fingerprints. All other CA certificates retain GmSSL's default validity limit,
+and the certificate dates are still checked.
+
+## Node.js API
+
+`request(options)` sends application data through the native GmSSL TLS client and resolves with the decrypted response bytes plus negotiated protocol and cipher-suite names.
+
+```js
+const { request } = require("@lxrwwxp/gmssl-nodejs-https");
+
+async function main() {
+  const result = await request({
+    profile: "tls13",
+    host: "127.0.0.1",
+    port: 8443,
+    serverName: "localhost",
+    caDirectory: "./certs/trusted-roots",
+    data: Buffer.from(
+      "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+      "ascii",
+    ),
+    timeoutMs: 10000,
+  });
+
+  console.log(result.protocol, result.cipherSuite);
+  process.stdout.write(result.data);
+}
+
+main().catch(console.error);
+```
+
+Options:
+
+- `profile`: required; `tlcp`, `tls12`, or `tls13`.
+- `host`: required; a hostname or IPv4 address.
+- `port`: optional; defaults to `443`.
+- `serverName`: optional; SNI and certificate hostname, defaults to `host`.
+- `caCert`: PEM file containing trusted CA certificates. Use this or `caDirectory`.
+- `caDirectory`: directory containing trusted CA `.pem`, `.crt`, or `.cer` files. The directory is scanned recursively; its certificates are combined temporarily, and GmSSL uses the matching issuer certificates while verifying the server chain.
+- `data`: required; non-empty string or `Buffer` to send as TLS application data. For HTTPS, provide a complete HTTP/1.x request.
+- `timeoutMs`: optional; defaults to `10000`, maximum `120000`.
+
+When neither option is provided, `GMSSL_CA_DIR` is used as the default trusted certificate directory. If both `caCert` and `caDirectory` are set, `request()` throws. Populate the directory only with CA certificates you trust; this option does not download certificates or disable chain and hostname verification.
+
+```js
+const { request } = require("@lxrwwxp/gmssl-nodejs-https");
+
+const result = await request({
+  profile: "tlcp",
+  host: "example.com",
+  caDirectory: "C:/app/certificates/trusted-roots",
+  data: Buffer.from("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
+});
+```
+
+The addon returns `{ data: Buffer, protocol: string, cipherSuite: string }`. It reads until the peer sends TLS `close_notify`, uses a 16 MiB response limit, and rejects truncated TLS connections. Requests run on Node's async-work queue rather than blocking the JavaScript event loop.
+
+Run the API profile tests with `npm test`.
+
+## Axios-compatible API
+
+The package provides a separate Axios-like `axios` export while preserving the
+legacy `request({ profile, host, data, ... })` API above. This is a native
+GmSSL-backed implementation, not the Axios package or a general-purpose Axios
+adapter.
+
+```js
+const { axios } = require("@lxrwwxp/gmssl-nodejs-https");
+
+async function main() {
+  const client = axios.create({
+    baseURL: "https://example.com/api",
+    profile: "tlcp",
+    caDirectory: "./certs/trusted-roots",
+    timeout: 10000,
+  });
+  client.interceptors.request.use((config) => config);
+
+  const response = await client.get("/users", {
+    params: { page: 1, active: true },
+    headers: { Accept: "application/json" },
+  });
+  console.log(response.status, response.data, response.protocol);
+}
+
+main().catch(console.error);
+```
+
+The Axios-like API supports `request`, `get`, `delete`, `head`, `options`,
+`post`, `put`, and `patch`; `baseURL`, query params, headers, JSON and byte
+bodies, Basic auth, timeouts, JSON/text/array-buffer responses, status
+validation, HTTPS redirects, decompression, instances, and request/response
+interceptors. `axios` defaults to TLCP, a 10-second timeout, and a 16 MiB body
+limit; the timeout range is 1-120 seconds.
+
+Responses contain Axios-style `data`, `status`, `statusText`, `headers`,
+`config`, and `request` fields, with the negotiated `protocol` and `cipherSuite`
+also exposed. Non-2xx statuses reject with an `AxiosError` by default; customize
+that behavior with `validateStatus`.
+
+This transport only supports HTTPS over HTTP/1.x and the GmSSL profiles above.
+Streaming responses/bodies, cancellation, progress callbacks, proxies, custom
+adapters, agents, and request/response transforms are not supported and are
+rejected when configured. The native transport's 16 MiB request/response
+limits cannot be increased.
+
+TypeScript consumers get public declarations from `index.d.ts`; no TS
+transpilation or runtime dependency is needed. The implementation remains
+CommonJS JavaScript for Node.js 12 compatibility.
+
+The GmSSL CLI HTTPS echo server can be started with:
+
+```powershell
+npm run start:cli -- --profile tls12 --cert .\server-chain.pem --key .\server-key.pem --port 8443
+```
+
+Use `--profile tlcp`, `tls12`, or `tls13`. TLCP certificate and key files must
+contain both signing and encryption credentials. For encrypted private keys,
+pass `--pass <password>`; the password is forwarded on the GmSSL command line
+and may be visible to local process inspectors, so this option is intended for
+testing rather than production secret handling.
+
+`npm start` passes a CA directory to the package. By default, that directory is `examples/root-ca`; set `GMSSL_CA_DIR` to use another directory. The GMCRT root and intermediate certificates are provided in `examples/root-ca`. The example does not download certificates; place any additional trusted CA certificates in the selected directory before running it.
+Run `npm run start:axios` to use the Axios-compatible API example. It accepts the same `GMSSL_PROFILE`, `GMSSL_HOST`, `GMSSL_PORT`, `GMSSL_SERVER_NAME`, and `GMSSL_CA_DIR` environment variables.
+
+## License
+
+This project is licensed under the Apache License 2.0; see [LICENSE](./LICENSE).
+It permits use, modification, and commercial distribution subject to the
+license conditions.
+
+The prebuilt native addons include GmSSL, also licensed under Apache License
+2.0. Its pinned revision and the compatibility patch applied by this project
+are documented in [NOTICE](./NOTICE). The npm package includes both files.
+

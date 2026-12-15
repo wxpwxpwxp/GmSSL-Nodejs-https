@@ -1,0 +1,680 @@
+#include <node_api.h>
+
+#include <gmssl/tls.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <string>
+#include <vector>
+
+#ifdef WIN32
+#include <winsock2.h>
+#else
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#endif
+
+namespace {
+
+constexpr size_t kMaxRequestBytes = 16 * 1024 * 1024;
+constexpr size_t kMaxResponseBytes = 16 * 1024 * 1024;
+constexpr int kDefaultTimeoutMs = 10000;
+constexpr int kMaxTimeoutMs = 120000;
+
+struct RequestOptions {
+  std::string profile;
+  std::string host;
+  std::string server_name;
+  std::string ca_cert;
+  int port = 443;
+  int timeout_ms = kDefaultTimeoutMs;
+  std::vector<uint8_t> request;
+};
+
+struct RequestWork {
+  napi_deferred deferred = nullptr;
+  napi_async_work work = nullptr;
+  RequestOptions options;
+  std::vector<uint8_t> response;
+  std::string protocol;
+  std::string cipher_suite;
+  std::string error;
+};
+
+enum class SocketInterest {
+  kRead,
+  kWrite,
+};
+
+std::once_flag socket_init_flag;
+int socket_init_result = 0;
+
+napi_value ThrowTypeError(napi_env env, const char* message) {
+  napi_throw_type_error(env, nullptr, message);
+  return nullptr;
+}
+
+napi_value ThrowError(napi_env env, const char* message) {
+  napi_throw_error(env, nullptr, message);
+  return nullptr;
+}
+
+bool GetProperty(napi_env env, napi_value object, const char* name, napi_value* value) {
+  return napi_get_named_property(env, object, name, value) == napi_ok;
+}
+
+bool ReadString(napi_env env, napi_value value, std::string* output) {
+  napi_valuetype type;
+  if (napi_typeof(env, value, &type) != napi_ok || type != napi_string) {
+    return false;
+  }
+
+  size_t length = 0;
+  if (napi_get_value_string_utf8(env, value, nullptr, 0, &length) != napi_ok) {
+    return false;
+  }
+  std::string result(length + 1, '\0');
+  size_t written = 0;
+  if (napi_get_value_string_utf8(env, value, &result[0], result.size(), &written) != napi_ok) {
+    return false;
+  }
+  result.resize(written);
+  if (result.find('\0') != std::string::npos) {
+    return false;
+  }
+  *output = std::move(result);
+  return true;
+}
+
+bool ReadOptionalInteger(
+    napi_env env,
+    napi_value object,
+    const char* name,
+    int default_value,
+    int min_value,
+    int max_value,
+    int* output) {
+  napi_value value;
+  if (!GetProperty(env, object, name, &value)) {
+    return false;
+  }
+
+  napi_valuetype type;
+  if (napi_typeof(env, value, &type) != napi_ok) {
+    return false;
+  }
+  if (type == napi_undefined) {
+    *output = default_value;
+    return true;
+  }
+  if (type != napi_number) {
+    return false;
+  }
+
+  double number = 0;
+  if (napi_get_value_double(env, value, &number) != napi_ok ||
+      !std::isfinite(number) || std::floor(number) != number ||
+      number < min_value || number > max_value) {
+    return false;
+  }
+  *output = static_cast<int>(number);
+  return true;
+}
+
+bool ReadRequestData(napi_env env, napi_value value, std::vector<uint8_t>* output) {
+  bool is_buffer = false;
+  if (napi_is_buffer(env, value, &is_buffer) != napi_ok) {
+    return false;
+  }
+
+  if (is_buffer) {
+    void* data = nullptr;
+    size_t length = 0;
+    if (napi_get_buffer_info(env, value, &data, &length) != napi_ok ||
+        length == 0 || length > kMaxRequestBytes) {
+      return false;
+    }
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    output->assign(bytes, bytes + length);
+    return true;
+  }
+
+  napi_valuetype type;
+  if (napi_typeof(env, value, &type) != napi_ok || type != napi_string) {
+    return false;
+  }
+  size_t length = 0;
+  if (napi_get_value_string_utf8(env, value, nullptr, 0, &length) != napi_ok ||
+      length == 0 || length > kMaxRequestBytes) {
+    return false;
+  }
+  output->resize(length + 1);
+  size_t written = 0;
+  if (napi_get_value_string_utf8(
+          env, value, reinterpret_cast<char*>(output->data()), length + 1, &written) != napi_ok ||
+      written != length) {
+    return false;
+  }
+  output->resize(length);
+  return true;
+}
+
+bool ParseOptions(napi_env env, napi_value value, RequestOptions* options, std::string* error) {
+  napi_valuetype type;
+  if (napi_typeof(env, value, &type) != napi_ok || type != napi_object) {
+    *error = "request(options) requires an options object.";
+    return false;
+  }
+
+  napi_value property;
+  if (!GetProperty(env, value, "profile", &property) ||
+      !ReadString(env, property, &options->profile)) {
+    *error = "options.profile must be tlcp, tls12, or tls13.";
+    return false;
+  }
+  if (options->profile != "tlcp" && options->profile != "tls12" &&
+      options->profile != "tls13") {
+    *error = "options.profile must be tlcp, tls12, or tls13.";
+    return false;
+  }
+
+  if (!GetProperty(env, value, "host", &property) ||
+      !ReadString(env, property, &options->host) || options->host.empty() ||
+      options->host.size() > 253) {
+    *error = "options.host must be a non-empty hostname or IPv4 address.";
+    return false;
+  }
+
+  if (!GetProperty(env, value, "caCert", &property) ||
+      !ReadString(env, property, &options->ca_cert) || options->ca_cert.empty()) {
+    *error = "options.caCert must be a readable PEM trust certificate path.";
+    return false;
+  }
+
+  if (!GetProperty(env, value, "data", &property) ||
+      !ReadRequestData(env, property, &options->request)) {
+    *error = "options.data must be a non-empty string or Buffer no larger than 16 MiB.";
+    return false;
+  }
+
+  if (!ReadOptionalInteger(env, value, "port", 443, 1, 65535, &options->port)) {
+    *error = "options.port must be an integer between 1 and 65535.";
+    return false;
+  }
+  if (!ReadOptionalInteger(
+          env, value, "timeoutMs", kDefaultTimeoutMs, 1, kMaxTimeoutMs, &options->timeout_ms)) {
+    *error = "options.timeoutMs must be an integer between 1 and 120000.";
+    return false;
+  }
+
+  if (!GetProperty(env, value, "serverName", &property)) {
+    *error = "Unable to read options.serverName.";
+    return false;
+  }
+  napi_valuetype server_name_type;
+  if (napi_typeof(env, property, &server_name_type) != napi_ok) {
+    *error = "options.serverName must be a string when provided.";
+    return false;
+  }
+  if (server_name_type == napi_undefined) {
+    options->server_name = options->host;
+  } else if (!ReadString(env, property, &options->server_name) ||
+             options->server_name.empty() || options->server_name.size() > 253) {
+    *error = "options.serverName must be a non-empty string when provided.";
+    return false;
+  }
+
+  return true;
+}
+
+bool WaitForSocket(
+    tls_socket_t socket,
+    SocketInterest interest,
+    const std::chrono::steady_clock::time_point& deadline,
+    std::string* error) {
+  for (;;) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      *error = "TLS operation timed out.";
+      return false;
+    }
+
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
+    timeval timeout{};
+    timeout.tv_sec = static_cast<long>(remaining.count() / 1000000);
+    timeout.tv_usec = static_cast<long>(remaining.count() % 1000000);
+
+    fd_set read_set;
+    fd_set write_set;
+    FD_ZERO(&read_set);
+    FD_ZERO(&write_set);
+    if (interest == SocketInterest::kRead) {
+      FD_SET(socket, &read_set);
+    } else {
+      FD_SET(socket, &write_set);
+    }
+
+#ifdef WIN32
+    const int result = select(0, &read_set, &write_set, nullptr, &timeout);
+#else
+    const int result = select(socket + 1, &read_set, &write_set, nullptr, &timeout);
+#endif
+    if (result > 0) {
+      return true;
+    }
+    if (result == 0) {
+      *error = "TLS operation timed out.";
+      return false;
+    }
+    if (tls_socket_get_error_type(tls_socket_get_error(), 0) ==
+        TLS_SOCKET_ERR_INTERRUPTED) {
+      continue;
+    }
+    *error = "Socket readiness wait failed.";
+    return false;
+  }
+}
+
+bool ConnectSocket(
+    tls_socket_t socket,
+    const sockaddr_in& address,
+    const std::chrono::steady_clock::time_point& deadline,
+    std::string* error) {
+  if (tls_socket_set_nonblocking(socket, 1) != 1) {
+    *error = "Failed to make the socket non-blocking.";
+    return false;
+  }
+  if (tls_socket_connect(socket, &address) == 1) {
+    return true;
+  }
+
+  const tls_socket_err_t socket_error =
+      tls_socket_get_error_type(tls_socket_get_error(), 0);
+  if (socket_error != TLS_SOCKET_ERR_WANT_WRITE &&
+      socket_error != TLS_SOCKET_ERR_WANT_READ) {
+    *error = "TCP connection failed.";
+    return false;
+  }
+  if (!WaitForSocket(socket, SocketInterest::kWrite, deadline, error)) {
+    return false;
+  }
+
+  int connect_error = 0;
+  tls_socklen_t error_length = static_cast<tls_socklen_t>(sizeof(connect_error));
+#ifdef WIN32
+  const int result = getsockopt(
+      socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&connect_error), &error_length);
+#else
+  const int result = getsockopt(socket, SOL_SOCKET, SO_ERROR, &connect_error, &error_length);
+#endif
+  if (result != 0 || connect_error != 0) {
+    *error = "TCP connection failed after socket readiness.";
+    return false;
+  }
+  return true;
+}
+
+bool DoHandshake(
+    TLS_CONNECT* connection,
+    const std::chrono::steady_clock::time_point& deadline,
+    std::string* error) {
+  for (;;) {
+    const int result = tls_do_handshake(connection);
+    if (result == 1) {
+      return true;
+    }
+    if (result == TLS_ERROR_RECV_AGAIN) {
+      if (WaitForSocket(connection->sock, SocketInterest::kRead, deadline, error)) {
+        continue;
+      }
+      return false;
+    }
+    if (result == TLS_ERROR_SEND_AGAIN) {
+      if (WaitForSocket(connection->sock, SocketInterest::kWrite, deadline, error)) {
+        continue;
+      }
+      return false;
+    }
+    *error = "GmSSL TLS handshake failed (error " + std::to_string(result) + ").";
+    return false;
+  }
+}
+
+bool SendRequest(
+    TLS_CONNECT* connection,
+    const std::vector<uint8_t>& request,
+    const std::chrono::steady_clock::time_point& deadline,
+    std::string* error) {
+  size_t offset = 0;
+  while (offset < request.size()) {
+    size_t sent = 0;
+    const int result =
+        tls_send(connection, request.data() + offset, request.size() - offset, &sent);
+    if (result == 1) {
+      if (sent == 0) {
+        *error = "GmSSL TLS send made no progress.";
+        return false;
+      }
+      offset += sent;
+      continue;
+    }
+    if (result == TLS_ERROR_RECV_AGAIN) {
+      if (WaitForSocket(connection->sock, SocketInterest::kRead, deadline, error)) {
+        continue;
+      }
+      return false;
+    }
+    if (result == TLS_ERROR_SEND_AGAIN) {
+      if (WaitForSocket(connection->sock, SocketInterest::kWrite, deadline, error)) {
+        continue;
+      }
+      return false;
+    }
+    *error = "GmSSL TLS send failed (error " + std::to_string(result) + ").";
+    return false;
+  }
+  return true;
+}
+
+bool ReceiveResponse(
+    TLS_CONNECT* connection,
+    std::vector<uint8_t>* response,
+    const std::chrono::steady_clock::time_point& deadline,
+    std::string* error) {
+  uint8_t buffer[8192];
+  for (;;) {
+    size_t received = 0;
+    const int result = tls_recv(connection, buffer, sizeof(buffer), &received);
+    if (result == 1) {
+      if (received == 0) {
+        continue;
+      }
+      if (received > kMaxResponseBytes - response->size()) {
+        *error = "TLS response exceeds the 16 MiB size limit.";
+        return false;
+      }
+      response->insert(response->end(), buffer, buffer + received);
+      continue;
+    }
+    if (result == 0) {
+      return true;
+    }
+    if (result == TLS_ERROR_RECV_AGAIN) {
+      if (WaitForSocket(connection->sock, SocketInterest::kRead, deadline, error)) {
+        continue;
+      }
+      return false;
+    }
+    if (result == TLS_ERROR_SEND_AGAIN) {
+      if (WaitForSocket(connection->sock, SocketInterest::kWrite, deadline, error)) {
+        continue;
+      }
+      return false;
+    }
+    if (result == TLS_ERROR_TCP_CLOSED) {
+      *error = "TLS peer closed the connection without close_notify.";
+      return false;
+    }
+    *error = "GmSSL TLS receive failed (error " + std::to_string(result) + ").";
+    return false;
+  }
+}
+
+int GetProtocol(const std::string& profile) {
+  if (profile == "tlcp") {
+    return TLS_protocol_tlcp;
+  }
+  if (profile == "tls12") {
+    return TLS_protocol_tls12;
+  }
+  return TLS_protocol_tls13;
+}
+
+int GetCipherSuite(const std::string& profile) {
+  if (profile == "tlcp") {
+    return TLS_cipher_ecc_sm4_cbc_sm3;
+  }
+  if (profile == "tls12") {
+    return TLS_cipher_ecdhe_sm4_cbc_sm3;
+  }
+  return TLS_cipher_sm4_gcm_sm3;
+}
+
+bool RunRequest(
+    RequestWork* work,
+    TLS_CTX* context,
+    TLS_CONNECT* connection,
+    bool* context_initialized,
+    bool* connection_initialized,
+    tls_socket_t* socket) {
+  std::call_once(socket_init_flag, []() {
+    socket_init_result = tls_socket_lib_init();
+  });
+  if (socket_init_result != 1) {
+    work->error = "GmSSL socket initialization failed.";
+    return false;
+  }
+
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(work->options.timeout_ms);
+
+  if (tls_ctx_init(context, GetProtocol(work->options.profile), TLS_client_mode) != 1) {
+    work->error = "GmSSL TLS context initialization failed.";
+    return false;
+  }
+  *context_initialized = true;
+
+  const int cipher_suite = GetCipherSuite(work->options.profile);
+  if (tls_ctx_set_cipher_suites(context, &cipher_suite, 1) != 1) {
+    work->error = "GmSSL rejected the requested cipher suite.";
+    return false;
+  }
+  if (tls_ctx_set_ca_certificates(
+          context, work->options.ca_cert.c_str(), TLS_DEFAULT_VERIFY_DEPTH) != 1) {
+    work->error = "GmSSL could not load or initialize the CA certificate file.";
+    return false;
+  }
+  if (work->options.profile != "tlcp") {
+    const int group = tls_named_curve_from_name("sm2p256v1");
+    const int signature = tls_signature_scheme_from_name("sm2sig_sm3");
+    if (group == 0 || signature == 0 ||
+        tls_ctx_set_supported_groups(context, &group, 1) != 1 ||
+        tls_ctx_set_signature_algorithms(context, &signature, 1) != 1) {
+      work->error = "GmSSL could not configure SM2 key exchange and signature algorithms.";
+      return false;
+    }
+  }
+
+  if (tls_init(connection, context) != 1) {
+    work->error = "GmSSL TLS connection initialization failed.";
+    return false;
+  }
+  *connection_initialized = true;
+  if (tls_set_hostname(connection, work->options.server_name.c_str()) != 1 ||
+      tls_set_server_name(connection) != 1) {
+    work->error = "GmSSL could not configure certificate hostname verification and SNI.";
+    return false;
+  }
+
+  struct sockaddr_in address {};
+  if (tls_socket_get_addr(work->options.host.c_str(), work->options.port, &address) != 1) {
+    work->error = "GmSSL could not resolve the host to an IPv4 address.";
+    return false;
+  }
+  if (tls_socket_create(socket, AF_INET, SOCK_STREAM, 0) != 1) {
+    work->error = "GmSSL could not create a TCP socket.";
+    return false;
+  }
+  if (!ConnectSocket(*socket, address, deadline, &work->error)) {
+    return false;
+  }
+  if (tls_set_socket(connection, *socket) != 1) {
+    work->error = "GmSSL could not attach the TCP socket to the TLS connection.";
+    return false;
+  }
+  if (!DoHandshake(connection, deadline, &work->error)) {
+    return false;
+  }
+  if (!SendRequest(connection, work->options.request, deadline, &work->error)) {
+    return false;
+  }
+  if (!ReceiveResponse(connection, &work->response, deadline, &work->error)) {
+    return false;
+  }
+
+  const char* protocol = tls_protocol_name(connection->protocol);
+  const char* suite = tls_cipher_suite_name(connection->cipher_suite);
+  work->protocol = protocol ? protocol : work->options.profile;
+  work->cipher_suite = suite ? suite : "unknown";
+  return true;
+}
+
+void ExecuteRequest(napi_env, void* data) {
+  auto* work = static_cast<RequestWork*>(data);
+  std::unique_ptr<TLS_CTX> context;
+  std::unique_ptr<TLS_CONNECT> connection;
+  bool context_initialized = false;
+  bool connection_initialized = false;
+  tls_socket_t socket = tls_socket_invalid();
+
+  try {
+    context = std::make_unique<TLS_CTX>();
+    connection = std::make_unique<TLS_CONNECT>();
+    RunRequest(
+        work,
+        context.get(),
+        connection.get(),
+        &context_initialized,
+        &connection_initialized,
+        &socket);
+  } catch (const std::exception& exception) {
+    work->error = std::string("Native GmSSL request failed: ") + exception.what();
+  } catch (...) {
+    work->error = "Native GmSSL request failed with an unknown native exception.";
+  }
+
+  if (connection_initialized) {
+    tls_cleanup(connection.get());
+  }
+  if (context_initialized) {
+    tls_ctx_cleanup(context.get());
+  }
+  if (tls_socket_is_valid(socket)) {
+    tls_socket_close(socket);
+  }
+}
+
+napi_value CreateResult(napi_env env, const RequestWork& work) {
+  napi_value result;
+  napi_value response;
+  napi_value protocol;
+  napi_value cipher_suite;
+  if (napi_create_object(env, &result) != napi_ok ||
+      napi_create_buffer_copy(
+          env,
+          work.response.size(),
+          work.response.empty() ? nullptr : work.response.data(),
+          nullptr,
+          &response) != napi_ok ||
+      napi_create_string_utf8(
+          env, work.protocol.c_str(), work.protocol.size(), &protocol) != napi_ok ||
+      napi_create_string_utf8(
+          env, work.cipher_suite.c_str(), work.cipher_suite.size(), &cipher_suite) != napi_ok ||
+      napi_set_named_property(env, result, "data", response) != napi_ok ||
+      napi_set_named_property(env, result, "protocol", protocol) != napi_ok ||
+      napi_set_named_property(env, result, "cipherSuite", cipher_suite) != napi_ok) {
+    return nullptr;
+  }
+  return result;
+}
+
+void CompleteRequest(napi_env env, napi_status status, void* data) {
+  auto* work = static_cast<RequestWork*>(data);
+  if (status != napi_ok && work->error.empty()) {
+    work->error = "Node.js cancelled the native TLS request.";
+  }
+
+  if (!work->error.empty()) {
+    napi_value error;
+    if (napi_create_string_utf8(env, work->error.c_str(), work->error.size(), &error) == napi_ok &&
+        napi_create_error(env, nullptr, error, &error) == napi_ok) {
+      napi_reject_deferred(env, work->deferred, error);
+    } else {
+      napi_value fallback_message;
+      napi_create_string_utf8(
+          env, "Native TLS request failed.", NAPI_AUTO_LENGTH, &fallback_message);
+      napi_create_error(env, nullptr, fallback_message, &error);
+      napi_reject_deferred(env, work->deferred, error);
+    }
+  } else {
+    napi_value result = CreateResult(env, *work);
+    if (result) {
+      napi_resolve_deferred(env, work->deferred, result);
+    } else {
+      napi_value error;
+      napi_create_string_utf8(env, "Could not create the TLS response object.", NAPI_AUTO_LENGTH, &error);
+      napi_create_error(env, nullptr, error, &error);
+      napi_reject_deferred(env, work->deferred, error);
+    }
+  }
+
+  napi_delete_async_work(env, work->work);
+  delete work;
+}
+
+napi_value Request(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok || argc != 1) {
+    return ThrowTypeError(env, "request(options) requires exactly one options object.");
+  }
+
+  auto* work = new (std::nothrow) RequestWork();
+  if (!work) {
+    return ThrowError(env, "Unable to allocate native TLS request state.");
+  }
+  if (!ParseOptions(env, argv[0], &work->options, &work->error)) {
+    const std::string error = work->error;
+    delete work;
+    return ThrowTypeError(env, error.c_str());
+  }
+
+  napi_value promise;
+  napi_value resource_name;
+  if (napi_create_promise(env, &work->deferred, &promise) != napi_ok ||
+      napi_create_string_utf8(env, "gmssl:request", NAPI_AUTO_LENGTH, &resource_name) != napi_ok ||
+      napi_create_async_work(
+          env, nullptr, resource_name, ExecuteRequest, CompleteRequest, work, &work->work) != napi_ok) {
+    delete work;
+    return ThrowError(env, "Unable to create the asynchronous native TLS request.");
+  }
+  if (napi_queue_async_work(env, work->work) != napi_ok) {
+    napi_delete_async_work(env, work->work);
+    delete work;
+    return ThrowError(env, "Unable to queue the asynchronous native TLS request.");
+  }
+  return promise;
+}
+
+napi_value Initialize(napi_env env, napi_value exports) {
+  napi_property_descriptor properties[] = {
+      {"request", nullptr, Request, nullptr, nullptr, nullptr, napi_default, nullptr},
+  };
+  if (napi_define_properties(env, exports, 1, properties) != napi_ok) {
+    return ThrowError(env, "Unable to initialize the GmSSL TLS addon.");
+  }
+  return exports;
+}
+
+}  // namespace
+
+NAPI_MODULE(gmssl_tls, Initialize)
