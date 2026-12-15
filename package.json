@@ -36,6 +36,13 @@
     "node-gyp": "^11.4.2",
     "typescript": "^4.9.5"
   },
-  "author": "",
+  "author": {
+    "name": "wxpwxpwxp",
+    "url": "https://github.com/wxpwxpwxp"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wxpwxpwxp/GmSSL-Nodejs-https.git"
+  },
   "license": "Apache-2.0"
 }
