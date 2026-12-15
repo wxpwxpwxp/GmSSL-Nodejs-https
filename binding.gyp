@@ -84,7 +84,8 @@
               "-pthread"
             ],
             "cflags_cc": [
-              "-std=c++17"
+              "-std=c++17",
+              "-fexceptions"
             ]
           }
         ],
