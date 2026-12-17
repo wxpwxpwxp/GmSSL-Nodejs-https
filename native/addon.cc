@@ -46,6 +46,7 @@ struct RequestWork {
   std::vector<uint8_t> response;
   std::string protocol;
   std::string cipher_suite;
+  std::vector<std::string> attempted_cipher_suites;
   std::string error;
 };
 
@@ -439,14 +440,37 @@ int GetProtocol(const std::string& profile) {
   return TLS_protocol_tls13;
 }
 
-int GetCipherSuite(const std::string& profile) {
+std::vector<int> GetCipherSuites(const std::string& profile) {
+  std::vector<int> candidates;
   if (profile == "tlcp") {
-    return TLS_cipher_ecc_sm4_cbc_sm3;
+    candidates = {
+        TLS_cipher_ecc_sm4_gcm_sm3,
+        TLS_cipher_ecc_sm4_cbc_sm3,
+        TLS_cipher_ecdhe_sm4_gcm_sm3,
+        TLS_cipher_ecdhe_sm4_cbc_sm3,
+    };
+  } else if (profile == "tls12") {
+    candidates = {
+        TLS_cipher_ecdhe_sm4_gcm_sm3,
+        TLS_cipher_ecdhe_sm4_cbc_sm3,
+    };
+  } else {
+    candidates = {
+        TLS_cipher_sm4_gcm_sm3,
+        TLS_cipher_sm4_ccm_sm3,
+    };
   }
-  if (profile == "tls12") {
-    return TLS_cipher_ecdhe_sm4_cbc_sm3;
+
+  std::vector<int> supported;
+  for (const int candidate : candidates) {
+    for (size_t i = 0; i < tls_cipher_suites_cnt; i++) {
+      if (tls_cipher_suites[i] == candidate) {
+        supported.push_back(candidate);
+        break;
+      }
+    }
   }
-  return TLS_cipher_sm4_gcm_sm3;
+  return supported;
 }
 
 bool RunRequest(
@@ -455,7 +479,11 @@ bool RunRequest(
     TLS_CONNECT* connection,
     bool* context_initialized,
     bool* connection_initialized,
-    tls_socket_t* socket) {
+    tls_socket_t* socket,
+    int cipher_suite,
+    const std::chrono::steady_clock::time_point& deadline,
+    bool* retry_with_next_suite) {
+  *retry_with_next_suite = false;
   std::call_once(socket_init_flag, []() {
     socket_init_result = tls_socket_lib_init();
   });
@@ -464,18 +492,15 @@ bool RunRequest(
     return false;
   }
 
-  const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(work->options.timeout_ms);
-
   if (tls_ctx_init(context, GetProtocol(work->options.profile), TLS_client_mode) != 1) {
     work->error = "GmSSL TLS context initialization failed.";
     return false;
   }
   *context_initialized = true;
 
-  const int cipher_suite = GetCipherSuite(work->options.profile);
   if (tls_ctx_set_cipher_suites(context, &cipher_suite, 1) != 1) {
-    work->error = "GmSSL rejected the requested cipher suite.";
+    work->error = "GmSSL rejected cipher suite " +
+                  std::string(tls_cipher_suite_name(cipher_suite)) + ".";
     return false;
   }
   if (tls_ctx_set_ca_certificates(
@@ -496,6 +521,7 @@ bool RunRequest(
 
   if (tls_init(connection, context) != 1) {
     work->error = "GmSSL TLS connection initialization failed.";
+    *retry_with_next_suite = true;
     return false;
   }
   *connection_initialized = true;
@@ -522,6 +548,7 @@ bool RunRequest(
     return false;
   }
   if (!DoHandshake(connection, deadline, &work->error)) {
+    *retry_with_next_suite = true;
     return false;
   }
   if (!SendRequest(connection, work->options.request, deadline, &work->error)) {
@@ -549,13 +576,65 @@ void ExecuteRequest(napi_env, void* data) {
   try {
     context = std::make_unique<TLS_CTX>();
     connection = std::make_unique<TLS_CONNECT>();
-    RunRequest(
-        work,
-        context.get(),
-        connection.get(),
-        &context_initialized,
-        &connection_initialized,
-        &socket);
+    const std::vector<int> cipher_suites = GetCipherSuites(work->options.profile);
+    if (cipher_suites.empty()) {
+      work->error = "No supported cipher suites are available for the selected profile.";
+    } else {
+      const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(work->options.timeout_ms);
+      std::vector<std::string> attempt_errors;
+      for (const int cipher_suite : cipher_suites) {
+        const char* suite_name = tls_cipher_suite_name(cipher_suite);
+        work->attempted_cipher_suites.push_back(
+            suite_name ? suite_name : "unknown");
+        bool retry_with_next_suite = false;
+        const bool succeeded = RunRequest(
+            work,
+            context.get(),
+            connection.get(),
+            &context_initialized,
+            &connection_initialized,
+            &socket,
+            cipher_suite,
+            deadline,
+            &retry_with_next_suite);
+
+        if (connection_initialized) {
+          tls_cleanup(connection.get());
+          connection_initialized = false;
+        }
+        if (context_initialized) {
+          tls_ctx_cleanup(context.get());
+          context_initialized = false;
+        }
+        if (tls_socket_is_valid(socket)) {
+          tls_socket_close(socket);
+          socket = tls_socket_invalid();
+        }
+
+        if (succeeded) {
+          break;
+        }
+
+        attempt_errors.push_back(
+            work->attempted_cipher_suites.back() + ": " + work->error);
+        work->error.clear();
+        if (!retry_with_next_suite ||
+            std::chrono::steady_clock::now() >= deadline) {
+          break;
+        }
+      }
+
+      if (work->cipher_suite.empty()) {
+        work->error = "All cipher-suite attempts failed. ";
+        for (size_t i = 0; i < attempt_errors.size(); i++) {
+          if (i > 0) {
+            work->error += " | ";
+          }
+          work->error += attempt_errors[i];
+        }
+      }
+    }
   } catch (const std::exception& exception) {
     work->error = std::string("Native GmSSL request failed: ") + exception.what();
   } catch (...) {
@@ -578,7 +657,10 @@ napi_value CreateResult(napi_env env, const RequestWork& work) {
   napi_value response;
   napi_value protocol;
   napi_value cipher_suite;
+  napi_value attempted_cipher_suites;
   if (napi_create_object(env, &result) != napi_ok ||
+      napi_create_array_with_length(
+          env, work.attempted_cipher_suites.size(), &attempted_cipher_suites) != napi_ok ||
       napi_create_buffer_copy(
           env,
           work.response.size(),
@@ -591,8 +673,21 @@ napi_value CreateResult(napi_env env, const RequestWork& work) {
           env, work.cipher_suite.c_str(), work.cipher_suite.size(), &cipher_suite) != napi_ok ||
       napi_set_named_property(env, result, "data", response) != napi_ok ||
       napi_set_named_property(env, result, "protocol", protocol) != napi_ok ||
-      napi_set_named_property(env, result, "cipherSuite", cipher_suite) != napi_ok) {
+      napi_set_named_property(env, result, "cipherSuite", cipher_suite) != napi_ok ||
+      napi_set_named_property(
+          env, result, "attemptedCipherSuites", attempted_cipher_suites) != napi_ok) {
     return nullptr;
+  }
+  for (size_t i = 0; i < work.attempted_cipher_suites.size(); i++) {
+    napi_value suite;
+    if (napi_create_string_utf8(
+            env,
+            work.attempted_cipher_suites[i].c_str(),
+            work.attempted_cipher_suites[i].size(),
+            &suite) != napi_ok ||
+        napi_set_element(env, attempted_cipher_suites, i, suite) != napi_ok) {
+      return nullptr;
+    }
   }
   return result;
 }

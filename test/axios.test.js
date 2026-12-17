@@ -6,10 +6,12 @@ const zlib = require("zlib");
 const { AxiosError, createAxiosInstance, isAxiosError, parseHttpResponse } = require("../src/axios");
 
 function nativeResponse(raw, protocol) {
+  const cipherSuite = "TLS_SM4_GCM_SM3";
   return {
     data: Buffer.from(raw),
     protocol: protocol || "TLS 1.3",
-    cipherSuite: "TLS_SM4_GCM_SM3",
+    cipherSuite,
+    attemptedCipherSuites: [cipherSuite],
   };
 }
 

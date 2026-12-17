@@ -8,17 +8,35 @@ test("public profiles expose the required protocol and cipher suite names", () =
   assert.deepEqual(PROFILES, {
     tlcp: {
       protocol: "TLCP 1.1",
-      cipherSuite: "TLS_ECC_SM4_CBC_SM3",
+      cipherSuite: "TLS_ECC_SM4_GCM_SM3",
+      cipherSuites: [
+        "TLS_ECC_SM4_GCM_SM3",
+        "TLS_ECC_SM4_CBC_SM3",
+        "TLS_ECDHE_SM4_GCM_SM3",
+        "TLS_ECDHE_SM4_CBC_SM3",
+      ],
     },
     tls12: {
       protocol: "TLS 1.2",
-      cipherSuite: "TLS_ECDHE_SM4_CBC_SM3",
+      cipherSuite: "TLS_ECDHE_SM4_GCM_SM3",
+      cipherSuites: [
+        "TLS_ECDHE_SM4_GCM_SM3",
+        "TLS_ECDHE_SM4_CBC_SM3",
+      ],
     },
     tls13: {
       protocol: "TLS 1.3",
       cipherSuite: "TLS_SM4_GCM_SM3",
+      cipherSuites: [
+        "TLS_SM4_GCM_SM3",
+        "TLS_SM4_CCM_SM3",
+      ],
     },
   });
+});
+
+test("TLS 1.3 exposes the SM4-CCM suite 0x00C7", () => {
+  assert.ok(PROFILES.tls13.cipherSuites.includes("TLS_SM4_CCM_SM3"));
 });
 
 test("request validates options before starting native work", () => {

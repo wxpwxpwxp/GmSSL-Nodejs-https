@@ -4,6 +4,7 @@ import {
   create,
   isAxiosError,
   request,
+  RequestDebugger,
   type AxiosRequestConfig,
   type AxiosResponse,
 } from "..";
@@ -32,6 +33,7 @@ const secondInstance = create({ baseURL: "https://localhost" });
 const isError = isAxiosError(new Error("sample"));
 const combined = axios.all([response, getResponse]);
 const clearCache: () => Promise<void> = clearCaCache;
+const requestDebugger: RequestDebugger = new RequestDebugger({ checkTcp: false });
 
 void legacy;
 void response;
@@ -41,3 +43,4 @@ void secondInstance;
 void isError;
 void combined;
 void clearCache;
+void requestDebugger;

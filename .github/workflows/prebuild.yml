@@ -73,12 +73,14 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             cmake -S gmssl-src -B gmssl-build -A "${{ matrix.cmake_arch }}" \
               -DBUILD_SHARED_LIBS=OFF \
+              -DENABLE_SM4_CCM=ON \
               -DCMAKE_POLICY_DEFAULT_CMP0091=NEW \
               '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>' \
               -DENABLE_TLS=ON -DENABLE_SHA2=ON
           else
             cmake -S gmssl-src -B gmssl-build -DCMAKE_BUILD_TYPE=Release \
-              -DBUILD_SHARED_LIBS=OFF -DENABLE_TLS=ON -DENABLE_SHA2=ON
+              -DBUILD_SHARED_LIBS=OFF -DENABLE_TLS=ON -DENABLE_SHA2=ON \
+              -DENABLE_SM4_CCM=ON
           fi
 
       - name: Build GmSSL static library
@@ -130,7 +132,7 @@ jobs:
               npm ci --ignore-scripts
               cmake -S gmssl-src -B gmssl-build -DCMAKE_BUILD_TYPE=Release \
                 -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-                -DENABLE_TLS=ON -DENABLE_SHA2=ON
+                -DENABLE_TLS=ON -DENABLE_SHA2=ON -DENABLE_SM4_CCM=ON
               cmake --build gmssl-build --config Release --target gmssl
               npm run build:prebuild
               if readelf -d "prebuilds/linux-${PREBUILD_ARCH}/gmssl_tls.node" \

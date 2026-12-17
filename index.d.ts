@@ -37,6 +37,7 @@ export interface NativeResponse {
   data: Uint8Array;
   protocol: string;
   cipherSuite: string;
+  attemptedCipherSuites: string[];
 }
 
 export interface AxiosRequestConfig<D = unknown> {
@@ -83,6 +84,7 @@ export interface AxiosResponse<T = unknown, D = unknown> {
   };
   protocol: string;
   cipherSuite: string;
+  attemptedCipherSuites: string[];
 }
 
 export class AxiosError<T = unknown, D = unknown> extends Error {
@@ -170,8 +172,28 @@ export interface AxiosInstance {
   };
 }
 
+export interface RequestDebuggerOptions {
+  client?: AxiosInstance;
+  logger?: (line: string) => void;
+  checkTcp?: boolean;
+}
+
+export class RequestDebugger {
+  constructor(options?: RequestDebuggerOptions);
+  request<T = unknown, D = unknown>(
+    config: AxiosRequestConfig<D>,
+  ): Promise<AxiosResponse<T, D>>;
+}
+
 export const PROFILES: Readonly<
-  Record<TransportProfile, { protocol: string; cipherSuite: string }>
+  Record<
+    TransportProfile,
+    {
+      protocol: string;
+      cipherSuite: string;
+      cipherSuites: readonly string[];
+    }
+  >
 >;
 export function request(options: LegacyRequestOptions): Promise<NativeResponse>;
 export function clearCaCache(): Promise<void>;

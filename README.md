@@ -2,13 +2,13 @@
 
 This project exposes an asynchronous Node.js client API backed by the GmSSL C TLS stack. It supports:
 
-| Profile | Protocol | Cipher suite |
+| Profile | Protocol | National cipher suites offered |
 | --- | --- | --- |
-| `tlcp` | TLCP 1.1 | `TLS_ECC_SM4_CBC_SM3` (`E0 13`) |
-| `tls12` | TLS 1.2 | `TLS_ECDHE_SM4_CBC_SM3` (`E0 11`) |
-| `tls13` | TLS 1.3 | `TLS_SM4_GCM_SM3` (`00 C6`) |
+| `tlcp` | TLCP 1.1 | `TLS_ECC_SM4_GCM_SM3` (`E0 53`), `TLS_ECC_SM4_CBC_SM3` (`E0 13`) |
+| `tls12` | TLS 1.2 | `TLS_ECDHE_SM4_GCM_SM3` (`E0 51`), `TLS_ECDHE_SM4_CBC_SM3` (`E0 11`) |
+| `tls13` | TLS 1.3 | `TLS_SM4_GCM_SM3` (`00 C6`), `TLS_SM4_CCM_SM3` (`00 C7`) |
 
-The client uses the selected suite only. It requires trusted CA certificates and verifies the peer certificate against `serverName` (which defaults to `host`); certificate verification cannot be disabled through this API.
+For each request, the client tries the compatible suites for the selected profile in order, opening a fresh TLS connection for each handshake attempt. It stops at the first successful handshake and sends the HTTP request only once, after negotiation, so a failed handshake cannot replay the application request. GCM is tried before CBC, with CBC retained as a fallback. TLCP ECDHE suites are included; GmSSL may reject their local initialization when the client has no signing/encryption certificate pair, after which the request proceeds to the next candidate. TLS 1.3 CCM (`TLS_SM4_CCM_SM3`, `0x00C7`) is included when supported by the linked GmSSL build. The negotiated suite is returned as `response.cipherSuite`, and the tried suites as `response.attemptedCipherSuites`. The client requires trusted CA certificates and verifies the peer certificate against `serverName` (which defaults to `host`); certificate verification cannot be disabled through this API.
 
 ## Runtime platforms and prebuilds
 
@@ -48,6 +48,7 @@ same static runtime setting used by the prebuild workflow:
 ```powershell
 cmake -S D:\GmSSL -B D:\GmSSL\build64-static -A x64 `
   -DBUILD_SHARED_LIBS=OFF `
+  -DENABLE_SM4_CCM=ON `
   -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
   '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>'
 cmake --build D:\GmSSL\build64-static --config Release --target gmssl
@@ -134,7 +135,7 @@ const result = await request({
 });
 ```
 
-The addon returns `{ data: Buffer, protocol: string, cipherSuite: string }`. It reads until the peer sends TLS `close_notify`, uses a 16 MiB response limit, and rejects truncated TLS connections. Requests run on Node's async-work queue rather than blocking the JavaScript event loop.
+The addon returns `{ data: Buffer, protocol: string, cipherSuite: string, attemptedCipherSuites: string[] }`. It reads until the peer sends TLS `close_notify`, uses a 16 MiB response limit, and rejects truncated TLS connections. Requests run on Node's async-work queue rather than blocking the JavaScript event loop.
 
 Run the API profile tests with `npm test`.
 
@@ -176,7 +177,7 @@ limit; the timeout range is 1-120 seconds.
 
 Responses contain Axios-style `data`, `status`, `statusText`, `headers`,
 `config`, and `request` fields, with the negotiated `protocol` and `cipherSuite`
-also exposed. Non-2xx statuses reject with an `AxiosError` by default; customize
+and tried `attemptedCipherSuites` also exposed. Non-2xx statuses reject with an `AxiosError` by default; customize
 that behavior with `validateStatus`.
 
 This transport only supports HTTPS over HTTP/1.x and the GmSSL profiles above.
@@ -184,6 +185,36 @@ Streaming responses/bodies, cancellation, progress callbacks, proxies, custom
 adapters, agents, and request/response transforms are not supported and are
 rejected when configured. The native transport's 16 MiB request/response
 limits cannot be increased.
+
+For connection troubleshooting, `RequestDebugger` logs request/profile details,
+runtime information, CA file format and SHA-256 fingerprints, DNS resolution,
+an optional TCP preflight, and the negotiated protocol/suite or error:
+
+```js
+const { RequestDebugger } = require("@lxrwwxp/gmssl-nodejs-https");
+
+async function main() {
+  const debug = new RequestDebugger();
+  await debug.request({
+    url: "https://example.com/",
+    profile: "tls12",
+    serverName: "example.com",
+    caDirectory: "./certs/trusted-roots",
+  });
+}
+
+main().catch(console.error);
+```
+
+The TCP preflight is enabled by default and opens one short-lived connection
+before the request; disable it with `new RequestDebugger({ checkTcp: false })`.
+Run the included example with `npm run start:debugger`. It accepts
+`GMSSL_PROFILE`, `GMSSL_HOST`, `GMSSL_PORT`, `GMSSL_SERVER_NAME`, and
+`GMSSL_CA_DIR`; set `GMSSL_CHECK_TCP=0` to skip the TCP preflight.
+Diagnostic output omits header values, request bodies, URL query values, and
+certificate contents, but includes the target host/path and local CA file paths.
+The native addon currently reports GmSSL's error text but does not expose
+low-level TLS alert details.
 
 TypeScript consumers get public declarations from `index.d.ts`; no TS
 transpilation or runtime dependency is needed. The implementation remains

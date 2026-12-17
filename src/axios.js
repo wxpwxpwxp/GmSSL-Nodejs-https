@@ -894,6 +894,7 @@ function createAxiosInstance(transport, initialDefaults) {
       },
       protocol: nativeResponse.protocol,
       cipherSuite: nativeResponse.cipherSuite,
+      attemptedCipherSuites: nativeResponse.attemptedCipherSuites,
     };
 
     const validateStatus = config.validateStatus;
