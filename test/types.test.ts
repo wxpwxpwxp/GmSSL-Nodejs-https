@@ -1,5 +1,6 @@
 import {
   axios,
+  clearCaCache,
   create,
   isAxiosError,
   request,
@@ -30,6 +31,7 @@ const callableResponse = axios<{ active: boolean }>({
 const secondInstance = create({ baseURL: "https://localhost" });
 const isError = isAxiosError(new Error("sample"));
 const combined = axios.all([response, getResponse]);
+const clearCache: () => Promise<void> = clearCaCache;
 
 void legacy;
 void response;
@@ -38,3 +40,4 @@ void callableResponse;
 void secondInstance;
 void isError;
 void combined;
+void clearCache;

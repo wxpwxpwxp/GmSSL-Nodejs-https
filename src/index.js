@@ -1,7 +1,7 @@
 "use strict";
 
 const native = require("./native-loader").loadNativeAddon();
-const { createCaBundle } = require("./ca-certificates");
+const { acquireCaBundle, clearCaCache } = require("./ca-certificates");
 const { AxiosError, createAxiosInstance, isAxiosError } = require("./axios");
 
 const PROFILES = Object.freeze({
@@ -42,11 +42,11 @@ function request(options) {
 }
 
 async function requestWithCaDirectory(options, caDirectory) {
-  const bundle = await createCaBundle(caDirectory);
+  const lease = await acquireCaBundle(caDirectory);
   try {
-    return await native.request({ ...options, caCert: bundle.caCert });
+    return await native.request({ ...options, caCert: lease.bundle.caCert });
   } finally {
-    // await bundle.cleanup();
+    lease.release();
   }
 }
 
@@ -56,4 +56,12 @@ function create(config) {
 
 const axios = create();
 
-module.exports = { AxiosError, PROFILES, axios, create, isAxiosError, request };
+module.exports = {
+  AxiosError,
+  PROFILES,
+  axios,
+  clearCaCache,
+  create,
+  isAxiosError,
+  request,
+};

@@ -25,7 +25,15 @@ Node.js 12 is end-of-life; use a supported Node.js release for production deploy
 Building from source requires Node.js, npm, Python, a C++17 toolchain, CMake,
 and a static GmSSL library built for the target OS and architecture. The
 default GmSSL paths are `D:\GmSSL\include` and
-`D:\GmSSL\build64-static\bin\Release\gmssl.lib` on Windows.
+`D:\GmSSL\build64-static\bin\Release\gmssl.lib` on Windows. Windows addon and
+GmSSL builds use the static MSVC runtime (`/MT`) so the Visual C++ runtime does
+not need to be installed separately. Windows system DLLs, such as Winsock,
+remain operating-system dependencies and are not bundled into the addon.
+Linux builds statically link GmSSL and the GCC C++/support runtimes, but still
+depend on glibc and operating-system libraries. macOS builds statically link
+GmSSL, but use the platform `libc++`, `libSystem`, and Security framework.
+These OS libraries cannot be bundled into a Node addon; the addon also requires
+a compatible Node.js runtime and matching platform architecture.
 
 The feature macros in `binding.gyp` must match those used to build GmSSL
 because they affect public structure layouts. The prebuild workflow checks out
@@ -34,7 +42,18 @@ static library, and compiles each target in the matrix. Linux targets are built
 and smoke-tested in manylinux 2.28 containers to keep their glibc requirement
 compatible with older distributions.
 
-For a local native build:
+For a local native build, configure the Windows GmSSL static library with the
+same static runtime setting used by the prebuild workflow:
+
+```powershell
+cmake -S D:\GmSSL -B D:\GmSSL\build64-static -A x64 `
+  -DBUILD_SHARED_LIBS=OFF `
+  -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
+  '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>'
+cmake --build D:\GmSSL\build64-static --config Release --target gmssl
+```
+
+Then build the addon:
 
 ```powershell
 npm ci
@@ -91,11 +110,18 @@ Options:
 - `port`: optional; defaults to `443`.
 - `serverName`: optional; SNI and certificate hostname, defaults to `host`.
 - `caCert`: PEM file containing trusted CA certificates. Use this or `caDirectory`.
-- `caDirectory`: directory containing trusted CA `.pem`, `.crt`, or `.cer` files. The directory is scanned recursively; its certificates are combined temporarily, and GmSSL uses the matching issuer certificates while verifying the server chain.
+- `caDirectory`: directory containing trusted CA `.pem`, `.crt`, or `.cer` files. The directory is scanned recursively; its certificates are combined into a cached bundle under the operating system's temporary directory and reused for requests to the same directory. GmSSL uses the matching issuer certificates while verifying the server chain. Call `await clearCaCache()` after changing CA files; it waits for active requests to finish and removes the cache so the next request rebuilds it.
 - `data`: required; non-empty string or `Buffer` to send as TLS application data. For HTTPS, provide a complete HTTP/1.x request.
 - `timeoutMs`: optional; defaults to `10000`, maximum `120000`.
 
 When neither option is provided, `GMSSL_CA_DIR` is used as the default trusted certificate directory. If both `caCert` and `caDirectory` are set, `request()` throws. Populate the directory only with CA certificates you trust; this option does not download certificates or disable chain and hostname verification.
+
+Use the exported `clearCaCache()` method to remove cached CA bundles, for example during certificate rotation:
+
+```js
+const { clearCaCache } = require("@lxrwwxp/gmssl-nodejs-https");
+await clearCaCache();
+```
 
 ```js
 const { request } = require("@lxrwwxp/gmssl-nodejs-https");

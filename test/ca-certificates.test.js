@@ -5,8 +5,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
-const { createCaBundle } = require("../src/ca-certificates");
-const { request } = require("../src/index");
+const { acquireCaBundle, createCaBundle } = require("../src/ca-certificates");
+const { clearCaCache, request } = require("../src/index");
 
 test("scans nested certificate files and combines their PEM certificates", async () => {
   const sourceDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "gmssl-ca-test-"));
@@ -57,6 +57,56 @@ test("reports an empty trusted certificate directory", async () => {
   }
 });
 
+test("reuses and explicitly clears the CA bundle cache", async () => {
+  const sourceDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "gmssl-ca-test-"));
+  try {
+    await fs.writeFile(
+      path.join(sourceDirectory, "root.pem"),
+      "-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n",
+    );
+
+    const firstLease = await acquireCaBundle(sourceDirectory);
+    const secondLease = await acquireCaBundle(sourceDirectory);
+    assert.equal(secondLease.bundle.caCert, firstLease.bundle.caCert);
+    const cachedPath = firstLease.bundle.caCert;
+
+    firstLease.release();
+    secondLease.release();
+    await clearCaCache();
+    await assert.rejects(fs.access(cachedPath), { code: "ENOENT" });
+
+    const rebuiltLease = await acquireCaBundle(sourceDirectory);
+    assert.equal(rebuiltLease.bundle.caCert, cachedPath);
+    await fs.access(rebuiltLease.bundle.caCert);
+    rebuiltLease.release();
+    await clearCaCache();
+  } finally {
+    await fs.rm(sourceDirectory, { recursive: true, force: true });
+  }
+});
+
+test("waits for active requests before clearing the CA bundle cache", async () => {
+  const sourceDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "gmssl-ca-test-"));
+  try {
+    await fs.writeFile(
+      path.join(sourceDirectory, "root.pem"),
+      "-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n",
+    );
+    const lease = await acquireCaBundle(sourceDirectory);
+    const cachedPath = lease.bundle.caCert;
+    const clearPromise = clearCaCache();
+
+    await new Promise((resolve) => setImmediate(resolve));
+    await fs.access(cachedPath);
+    lease.release();
+    await clearPromise;
+    await assert.rejects(fs.access(cachedPath), { code: "ENOENT" });
+  } finally {
+    await clearCaCache();
+    await fs.rm(sourceDirectory, { recursive: true, force: true });
+  }
+});
+
 test("uses GMSSL_CA_DIR as the default CA source", async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "gmssl-ca-test-"));
   const previousDirectory = process.env.GMSSL_CA_DIR;
@@ -75,6 +125,7 @@ test("uses GMSSL_CA_DIR as the default CA source", async () => {
     } else {
       process.env.GMSSL_CA_DIR = previousDirectory;
     }
+    await clearCaCache();
     await fs.rm(directory, { recursive: true, force: true });
   }
 });

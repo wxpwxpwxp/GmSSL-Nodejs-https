@@ -65,8 +65,8 @@
             "msvs_settings": {
               "VCCLCompilerTool": {
                 "ExceptionHandling": 1,
+                "RuntimeLibrary": 0,
                 "AdditionalOptions": [
-                  "/MD",
                   "/std:c++17",
                   "/utf-8"
                 ]
@@ -82,6 +82,10 @@
               "-ldl",
               "-lm",
               "-pthread"
+            ],
+            "ldflags": [
+              "-static-libstdc++",
+              "-static-libgcc"
             ],
             "cflags_cc": [
               "-std=c++17",

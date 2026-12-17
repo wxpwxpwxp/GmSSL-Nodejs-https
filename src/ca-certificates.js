@@ -1,5 +1,6 @@
 "use strict";
 
+const crypto = require("crypto");
 const fs = require("fs").promises;
 const os = require("os");
 const path = require("path");
@@ -7,8 +8,11 @@ const path = require("path");
 const CERTIFICATE_EXTENSIONS = new Set([".cer", ".crt", ".pem"]);
 const CERTIFICATE_PATTERN =
   /-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g;
+const CA_CACHE_DIRECTORY = path.join(os.tmpdir(), "gmssl-nodejs-https", "ca");
+const bundleCache = new Map();
+let clearPromise;
 
-async function removeTemporaryBundle(directory, bundlePath) {
+async function removeCachedBundle(bundlePath) {
   try {
     await fs.unlink(bundlePath);
   } catch (error) {
@@ -16,12 +20,27 @@ async function removeTemporaryBundle(directory, bundlePath) {
       throw error;
     }
   }
+}
+
+async function writeCachedBundle(bundlePath, contents) {
+  const temporaryPath = `${bundlePath}.${process.pid}.${crypto
+    .randomBytes(8)
+    .toString("hex")}.tmp`;
+  await fs.writeFile(temporaryPath, contents, { flag: "wx", mode: 0o600 });
   try {
-    await fs.rmdir(directory);
+    await fs.rename(temporaryPath, bundlePath);
   } catch (error) {
-    if (error.code !== "ENOENT") {
+    if (error.code !== "EEXIST" && error.code !== "EPERM") {
+      await removeCachedBundle(temporaryPath);
       throw error;
     }
+    try {
+      await fs.access(bundlePath);
+    } catch (_) {
+      await removeCachedBundle(temporaryPath);
+      throw error;
+    }
+    await removeCachedBundle(temporaryPath);
   }
 }
 
@@ -64,19 +83,113 @@ async function createCaBundle(directory) {
     certificates.push(...matches);
   }
 
-  const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "gmssl-ca-"));
-  const caCert = path.join(temporaryDirectory, "roots.pem");
-  try {
-    await fs.writeFile(caCert, `${certificates.join("\n")}\n`, "ascii");
-  } catch (error) {
-    await removeTemporaryBundle(temporaryDirectory, caCert);
-    throw error;
-  }
+  const contents = `${certificates.join("\n")}\n`;
+  const cacheKey = crypto
+    .createHash("sha256")
+    .update(path.resolve(directory))
+    .update("\0")
+    .update(contents)
+    .digest("hex");
+  await fs.mkdir(CA_CACHE_DIRECTORY, { recursive: true, mode: 0o700 });
+  const caCert = path.join(CA_CACHE_DIRECTORY, `${cacheKey}.pem`);
+  await writeCachedBundle(caCert, contents);
 
   return {
     caCert,
-    cleanup: () => removeTemporaryBundle(temporaryDirectory, caCert),
+    cleanup: () => removeCachedBundle(caCert),
   };
 }
 
-module.exports = { createCaBundle };
+function createCacheEntry(directory) {
+  const entry = { active: 0, idleWaiters: [] };
+  entry.promise = createCaBundle(directory)
+    .then((bundle) => {
+      entry.bundle = bundle;
+      return bundle;
+    })
+    .catch((error) => {
+      if (bundleCache.get(path.resolve(directory)) === entry) {
+        bundleCache.delete(path.resolve(directory));
+      }
+      throw error;
+    });
+  return entry;
+}
+
+function releaseEntry(entry) {
+  entry.active -= 1;
+  if (entry.active === 0) {
+    for (const resolve of entry.idleWaiters.splice(0)) {
+      resolve();
+    }
+  }
+}
+
+async function acquireCaBundle(directory) {
+  if (clearPromise) {
+    await clearPromise;
+  }
+  if (typeof directory !== "string" || directory.length === 0) {
+    throw new TypeError("options.caDirectory must be a non-empty directory path.");
+  }
+
+  const resolvedDirectory = path.resolve(directory);
+  let entry = bundleCache.get(resolvedDirectory);
+  if (!entry) {
+    entry = createCacheEntry(resolvedDirectory);
+    bundleCache.set(resolvedDirectory, entry);
+  }
+  entry.active += 1;
+  try {
+    const bundle = await entry.promise;
+    return {
+      bundle,
+      release: () => releaseEntry(entry),
+    };
+  } catch (error) {
+    releaseEntry(entry);
+    throw error;
+  }
+}
+
+async function waitForEntryIdle(entry) {
+  if (entry.active > 0) {
+    await new Promise((resolve) => entry.idleWaiters.push(resolve));
+  }
+}
+
+async function clearCaCacheContents() {
+  const entries = Array.from(bundleCache.values());
+  await Promise.all(entries.map((entry) => entry.promise.catch(() => undefined)));
+  await Promise.all(entries.map(waitForEntryIdle));
+
+  const files = await fs.readdir(CA_CACHE_DIRECTORY).catch((error) => {
+    if (error.code === "ENOENT") {
+      return [];
+    }
+    throw error;
+  });
+  for (const file of files) {
+    await removeCachedBundle(path.join(CA_CACHE_DIRECTORY, file));
+  }
+  try {
+    await fs.rmdir(CA_CACHE_DIRECTORY);
+    await fs.rmdir(path.dirname(CA_CACHE_DIRECTORY));
+  } catch (error) {
+    if (error.code !== "ENOENT" && error.code !== "ENOTEMPTY") {
+      throw error;
+    }
+  }
+  bundleCache.clear();
+}
+
+function clearCaCache() {
+  if (!clearPromise) {
+    clearPromise = clearCaCacheContents().finally(() => {
+      clearPromise = undefined;
+    });
+  }
+  return clearPromise;
+}
+
+module.exports = { acquireCaBundle, clearCaCache, createCaBundle };

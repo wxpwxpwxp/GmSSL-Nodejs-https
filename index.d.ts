@@ -174,6 +174,7 @@ export const PROFILES: Readonly<
   Record<TransportProfile, { protocol: string; cipherSuite: string }>
 >;
 export function request(options: LegacyRequestOptions): Promise<NativeResponse>;
+export function clearCaCache(): Promise<void>;
 export const axios: AxiosInstance;
 export function create(config?: AxiosRequestConfig): AxiosInstance;
 export function isAxiosError(error: unknown): error is AxiosError;
