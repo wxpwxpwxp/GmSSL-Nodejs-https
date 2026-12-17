@@ -1,6 +1,6 @@
 {
   "name": "@lxrwwxp/gmssl-nodejs-https",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Node.js N-API client for GmSSL TLCP/TLS HTTPS",
   "main": "src/index.js",
   "types": "index.d.ts",
