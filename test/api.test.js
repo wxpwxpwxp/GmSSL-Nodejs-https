@@ -18,7 +18,7 @@ test("public profiles expose the required protocol and cipher suite names", () =
     },
     tls12: {
       protocol: "TLS 1.2",
-      cipherSuite: "TLS_ECDHE_SM4_GCM_SM3",
+      cipherSuite: "TLS_ECC_SM4_GCM_SM3",
       cipherSuites: [
         "TLS_ECC_SM4_GCM_SM3",
         "TLS_ECDHE_SM4_GCM_SM3",

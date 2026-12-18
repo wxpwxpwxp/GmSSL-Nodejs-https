@@ -64,7 +64,9 @@ jobs:
 
       - name: Apply project GmSSL compatibility patch
         shell: bash
-        run: git -C gmssl-src apply "$GITHUB_WORKSPACE/patches/gmssl-certificate-validation.patch"
+        run: |
+          git -C gmssl-src apply "$GITHUB_WORKSPACE/patches/gmssl-certificate-validation.patch"
+          git -C gmssl-src apply "$GITHUB_WORKSPACE/patches/gmssl-tls12-ecc.patch"
 
       - name: Configure GmSSL
         if: matrix.platform != 'linux'

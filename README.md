@@ -6,9 +6,9 @@ This project exposes an asynchronous Node.js client API backed by the GmSSL C TL
 | --- | --- | --- |
 | `tlcp` | TLCP 1.1 | `TLS_ECC_SM4_GCM_SM3` (`E0 53`), `TLS_ECC_SM4_CBC_SM3` (`E0 13`) |
 | `tls12` | TLS 1.2 | `TLS_ECC_SM4_GCM_SM3` (`E0 53`), `TLS_ECDHE_SM4_GCM_SM3` (`E0 51`), `TLS_ECDHE_SM4_CBC_SM3` (`E0 11`), `TLS_ECC_SM4_CBC_SM3` (`E0 13`) |
-| `tls13` | TLS 1.3 | `TLS_ECC_SM4_GCM_SM3` (`E0 53`), `TLS_SM4_GCM_SM3` (`00 C6`), `TLS_SM4_CCM_SM3` (`00 C7`) |
+| `tls13` | TLS 1.3 | `TLS_SM4_GCM_SM3` (`00 C6`), `TLS_SM4_CCM_SM3` (`00 C7`) |
 
-For each request, the client tries the compatible suites for the selected profile in order, opening a fresh TLS connection for each handshake attempt. It stops at the first successful handshake and sends the HTTP request only once, after negotiation, so a failed handshake cannot replay the application request. GCM is tried before CBC, with CBC retained as a fallback. TLCP ECDHE suites are included; GmSSL may reject their local initialization when the client has no signing/encryption certificate pair, after which the request proceeds to the next candidate. TLS 1.3 CCM (`TLS_SM4_CCM_SM3`, `0x00C7`) is included when supported by the linked GmSSL build. The negotiated suite is returned as `response.cipherSuite`, and the tried suites as `response.attemptedCipherSuites`. The client requires trusted CA certificates and verifies the peer certificate against `serverName` (which defaults to `host`); certificate verification cannot be disabled through this API.
+For each request, the client tries the compatible suites for the selected profile in order, opening a fresh TLS connection for each handshake attempt. It stops at the first successful handshake and sends the HTTP request only once, after negotiation, so a failed handshake cannot replay the application request. TLS 1.2 prefers `TLS_ECC_SM4_GCM_SM3` for servers using the SM2 dual-certificate key-transport handshake, then falls back to ECDHE suites. GCM is tried before CBC, with CBC retained as a fallback. TLCP ECDHE suites are included; GmSSL may reject their local initialization when the client has no signing/encryption certificate pair, after which the request proceeds to the next candidate. TLS 1.3 CCM (`TLS_SM4_CCM_SM3`, `0x00C7`) is included when supported by the linked GmSSL build. The negotiated suite is returned as `response.cipherSuite`, and the tried suites as `response.attemptedCipherSuites`. The client requires trusted CA certificates and verifies the peer certificate against `serverName` (which defaults to `host`); certificate verification cannot be disabled through this API.
 
 ## Runtime platforms and prebuilds
 
@@ -37,7 +37,7 @@ a compatible Node.js runtime and matching platform architecture.
 
 The feature macros in `binding.gyp` must match those used to build GmSSL
 because they affect public structure layouts. The prebuild workflow checks out
-the pinned GmSSL revision, applies the project compatibility patch, builds the
+the pinned GmSSL revision, applies the project compatibility patches, builds the
 static library, and compiles each target in the matrix. Linux targets are built
 and smoke-tested in manylinux 2.28 containers to keep their glibc requirement
 compatible with older distributions.
@@ -71,10 +71,13 @@ with `npm publish <tarball-path>`.
 
 The GMCRT test certificates use an empty `BasicConstraints` sequence in the
 leaf certificates and a 20-year validity for their CA certificates. The
-compatibility patch accepts that encoding and allows the longer validity only
-for the two GMCRT test CA certificates identified by their SHA-256
-fingerprints. All other CA certificates retain GmSSL's default validity limit,
-and the certificate dates are still checked.
+certificate-validation compatibility patch accepts that encoding and allows
+the longer validity only for the two GMCRT test CA certificates identified by
+their SHA-256 fingerprints. The TLS 1.2 ECC compatibility patch routes the
+`TLS_ECC_SM4_GCM_SM3` suite through GmSSL's SM2 dual-certificate key-transport
+handshake while retaining TLS 1.2 record/version handling. All other CA
+certificates retain GmSSL's default validity limit, and the certificate dates
+are still checked.
 
 ## Node.js API
 
@@ -242,6 +245,6 @@ It permits use, modification, and commercial distribution subject to the
 license conditions.
 
 The prebuilt native addons include GmSSL, also licensed under Apache License
-2.0. Its pinned revision and the compatibility patch applied by this project
+2.0. Its pinned revision and the compatibility patches applied by this project
 are documented in [NOTICE](./NOTICE). The npm package includes both files.
 

@@ -11,7 +11,7 @@ const PROFILES = Object.freeze({
   }),
   tls12: Object.freeze({
     command: "tls12_server",
-    cipherSuite: TLS_PROFILES.tls12.cipherSuite,
+    cipherSuite: "TLS_ECDHE_SM4_GCM_SM3",
     extraArgs: ["-supported_group", "sm2p256v1", "-sig_alg", "sm2sig_sm3"],
     certificateNote: "TLS 1.2 requires one server certificate and private key.",
   }),
