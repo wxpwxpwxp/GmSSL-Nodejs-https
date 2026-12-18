@@ -16,6 +16,7 @@ module.exports = Object.freeze({
     cipherSuite: "TLS_ECC_SM4_GCM_SM3",
     cipherSuites: Object.freeze([
       "TLS_ECC_SM4_GCM_SM3",
+      "TLS_ECC_SM4_CBC_SM3",
       "TLS_ECDHE_SM4_GCM_SM3",
       "TLS_ECDHE_SM4_CBC_SM3"
     ]),
@@ -24,6 +25,8 @@ module.exports = Object.freeze({
     protocol: "TLS 1.3",
     cipherSuite: "TLS_SM4_GCM_SM3",
     cipherSuites: Object.freeze([
+      "TLS_ECC_SM4_GCM_SM3",
+      "TLS_ECC_SM4_CBC_SM3",
       "TLS_SM4_GCM_SM3",
       "TLS_SM4_CCM_SM3",
     ]),

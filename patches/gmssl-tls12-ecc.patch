@@ -11,7 +11,7 @@ index 7b953aff..43022ced 100644
  int tlcp_send_client_key_exchange(TLS_CONNECT *conn);
  int tlcp_recv_client_key_exchange(TLS_CONNECT *conn);
 diff --git a/src/tlcp.c b/src/tlcp.c
-index f243c598..e638f284 100644
+index f243c598..53e6a9a9 100644
 --- a/src/tlcp.c
 +++ b/src/tlcp.c
 @@ -875,7 +875,7 @@ int tlcp_recv_server_certificate(TLS_CONNECT *conn)
@@ -54,24 +54,147 @@ index f243c598..e638f284 100644
  		|| conn->pre_master_secret_len != 48) {
  		error_print();
  		return -1;
+@@ -2014,7 +2018,7 @@ int tlcp_recv_client_key_exchange(TLS_CONNECT *conn)
+ 	if (conn->verbose)
+ 		tls_trace("recv ClientKeyExchange\n");
+ 
+-	if (tls_record_protocol(conn->record) != TLS_protocol_tlcp) {
++	if (tls_record_protocol(conn->record) != conn->protocol) {
+ 		error_print();
+ 		tls_send_alert(conn, TLS_alert_unexpected_message);
+ 		return -1;
+diff --git a/src/tls.c b/src/tls.c
+index d5c5e371..4fb89102 100644
+--- a/src/tls.c
++++ b/src/tls.c
+@@ -308,6 +308,8 @@ int tls_record_set_data(uint8_t *record, const uint8_t *data, size_t datalen)
+ int tls_cipher_suite_get(int cipher_suite, const BLOCK_CIPHER **cipher, const DIGEST **digest)
+ {
+ 	switch (cipher_suite) {
++	case TLS_cipher_ecc_sm4_cbc_sm3:
++	case TLS_cipher_ecc_sm4_gcm_sm3:
+ 	case TLS_cipher_ecdhe_sm4_cbc_sm3:
+ 	case TLS_cipher_ecdhe_sm4_gcm_sm3:
+ 	case TLS_cipher_sm4_gcm_sm3:
+@@ -939,7 +941,13 @@ int tls_derive_master_secret(TLS_CONNECT *conn)
+ 		}
+ 		break;
+ 	case TLS_protocol_tls12:
+-		if (conn->pre_master_secret_len != 32) {
++		if (conn->cipher_suite == TLS_cipher_ecc_sm4_cbc_sm3
++			|| conn->cipher_suite == TLS_cipher_ecc_sm4_gcm_sm3) {
++			if (conn->pre_master_secret_len != 48) {
++				error_print();
++				return -1;
++			}
++		} else if (conn->pre_master_secret_len != 32) {
+ 			error_print();
+ 			return -1;
+ 		}
 diff --git a/src/tls12.c b/src/tls12.c
-index ccd6675a..268fbbb3 100644
+index ccd6675a..9102e889 100644
 --- a/src/tls12.c
 +++ b/src/tls12.c
-@@ -47,6 +47,7 @@ const size_t tls12_signature_algorithms_cnt =
+@@ -47,8 +47,10 @@ const size_t tls12_signature_algorithms_cnt =
  	sizeof(tls12_signature_algorithms)/sizeof(tls12_signature_algorithms[0]);
  
  const int tls12_cipher_suites[] = {
+-	TLS_cipher_ecdhe_sm4_cbc_sm3,
 +	TLS_cipher_ecc_sm4_gcm_sm3,
- 	TLS_cipher_ecdhe_sm4_cbc_sm3,
++	TLS_cipher_ecc_sm4_cbc_sm3,
  	TLS_cipher_ecdhe_sm4_gcm_sm3,
++	TLS_cipher_ecdhe_sm4_cbc_sm3,
  #if defined(ENABLE_AES) && defined(ENABLE_SHA2) && defined(ENABLE_SECP256R1)
-@@ -3505,12 +3506,16 @@ int tls12_do_client_handshake(TLS_CONNECT *conn)
+ 	TLS_cipher_ecdhe_ecdsa_with_aes_128_cbc_sha256,
+ 	TLS_cipher_ecdhe_ecdsa_with_aes_128_gcm_sha256,
+@@ -624,9 +626,17 @@ int tls_signature_scheme_match_cipher_suite(int sig_alg, int cipher_suite)
+ 	return 1;
+ }
+ 
++static int tls12_cipher_suite_is_ecc(int cipher_suite)
++{
++	return cipher_suite == TLS_cipher_ecc_sm4_cbc_sm3
++		|| cipher_suite == TLS_cipher_ecc_sm4_gcm_sm3;
++}
++
+ static int tls12_cipher_suite_match_cert_group(int cipher_suite, int cert_group)
+ {
+ 	switch (cipher_suite) {
++	case TLS_cipher_ecc_sm4_cbc_sm3:
++	case TLS_cipher_ecc_sm4_gcm_sm3:
+ 	case TLS_cipher_ecdhe_sm4_cbc_sm3:
+ 	case TLS_cipher_ecdhe_sm4_gcm_sm3:
+ 		return cert_group == TLS_curve_sm2p256v1;
+@@ -649,6 +659,8 @@ static int tls12_signature_scheme_match_cipher_suite(int sig_alg, int cipher_sui
+ 	switch (sig_alg) {
+ 	case TLS_sig_sm2sig_sm3:
+ 		switch (cipher_suite) {
++		case TLS_cipher_ecc_sm4_cbc_sm3:
++		case TLS_cipher_ecc_sm4_gcm_sm3:
+ 		case TLS_cipher_ecdhe_sm4_cbc_sm3:
+ 		case TLS_cipher_ecdhe_sm4_gcm_sm3:
+ 			return 1;
+@@ -669,6 +681,8 @@ static int tls12_signature_scheme_match_cipher_suite(int sig_alg, int cipher_sui
+ static int tls12_key_exchange_group_match_cipher_suite(int group, int cipher_suite)
+ {
+ 	switch (cipher_suite) {
++	case TLS_cipher_ecc_sm4_cbc_sm3:
++	case TLS_cipher_ecc_sm4_gcm_sm3:
+ 	case TLS_cipher_ecdhe_sm4_cbc_sm3:
+ 	case TLS_cipher_ecdhe_sm4_gcm_sm3:
+ 		return group == TLS_curve_sm2p256v1;
+@@ -1138,7 +1152,7 @@ int tls_recv_server_hello(TLS_CONNECT *conn)
+ 		return -1;
+ 	}
+ 	conn->cipher_suite = cipher_suite;
+-	if (conn->protocol == TLS_protocol_tlcp
++	if ((conn->protocol == TLS_protocol_tlcp || tls12_cipher_suite_is_ecc(conn->cipher_suite))
+ 		&& tls12_select_tlcp_signature_scheme(conn->cipher_suite, &conn->sig_alg) != 1) {
+ 		error_print();
+ 		tls_send_alert(conn, TLS_alert_handshake_failure);
+@@ -1772,9 +1786,8 @@ int tls_send_client_certificate(TLS_CONNECT *conn)
+ 	if (conn->recordlen == 0) {
+ 		client_certs = conn->client_certs;
+ 		client_certs_len = conn->client_certs_len;
+-		if (conn->protocol == TLS_protocol_tlcp
+-			&& (conn->cipher_suite == TLS_cipher_ecc_sm4_cbc_sm3
+-				|| conn->cipher_suite == TLS_cipher_ecc_sm4_gcm_sm3)) {
++		if ((conn->protocol == TLS_protocol_tlcp || tls12_cipher_suite_is_ecc(conn->cipher_suite))
++			&& tls12_cipher_suite_is_ecc(conn->cipher_suite)) {
+ 			if (tlcp_client_certs_without_encryption_cert(conn->client_certs, conn->client_certs_len,
+ 				client_certs_without_enc, &client_certs_without_enc_len,
+ 				sizeof(client_certs_without_enc)) != 1) {
+@@ -2445,7 +2458,7 @@ int tls_recv_client_hello(TLS_CONNECT *conn)
+ 		tls_send_alert(conn, TLS_alert_handshake_failure);
+ 		return -1;
+ 	}
+-	if (conn->protocol == TLS_protocol_tlcp
++	if ((conn->protocol == TLS_protocol_tlcp || tls12_cipher_suite_is_ecc(conn->cipher_suite))
+ 		&& tls12_select_tlcp_signature_scheme(conn->cipher_suite, &conn->sig_alg) != 1) {
+ 		error_print();
+ 		tls_send_alert(conn, TLS_alert_handshake_failure);
+@@ -3308,6 +3321,7 @@ int tls12_send(TLS_CONNECT *conn, const uint8_t *in, size_t inlen, size_t *sentl
+ 		if(conn->verbose) tls_record_print(stderr, 0, 0, conn->cipher_suite, conn->databuf, tls_record_length(conn->databuf));
+ 
+ 		switch (conn->cipher_suite) {
++		case TLS_cipher_ecc_sm4_cbc_sm3:
+ 		case TLS_cipher_ecdhe_sm4_cbc_sm3:
+ 		case TLS_cipher_ecdhe_ecdsa_with_aes_128_cbc_sha256:
+ 			if (tls_cbc_encrypt(hmac_ctx, enc_key, seq_num, conn->databuf,
+@@ -3318,6 +3332,7 @@ int tls12_send(TLS_CONNECT *conn, const uint8_t *in, size_t inlen, size_t *sentl
+ 			}
+ 			break;
+ 
++		case TLS_cipher_ecc_sm4_gcm_sm3:
+ 		case TLS_cipher_ecdhe_sm4_gcm_sm3:
+ 		case TLS_cipher_ecdhe_ecdsa_with_aes_128_gcm_sha256:
+ 			if (tls_gcm_encrypt(enc_key, fixed_iv, seq_num, conn->databuf,
+@@ -3505,12 +3520,16 @@ int tls12_do_client_handshake(TLS_CONNECT *conn)
  		break;
  
  	case TLS_state_server_certificate:
 -		ret = tls_recv_server_certificate(conn);
-+		ret = conn->cipher_suite == TLS_cipher_ecc_sm4_gcm_sm3
++		ret = tls12_cipher_suite_is_ecc(conn->cipher_suite)
 +			? tlcp_recv_server_certificate(conn)
 +			: tls_recv_server_certificate(conn);
  		next_state = TLS_state_server_key_exchange;
@@ -79,28 +202,204 @@ index ccd6675a..268fbbb3 100644
  
  	case TLS_state_server_key_exchange:
 -		ret = tls_recv_server_key_exchange(conn);
-+		ret = conn->cipher_suite == TLS_cipher_ecc_sm4_gcm_sm3
++		ret = tls12_cipher_suite_is_ecc(conn->cipher_suite)
 +			? tlcp_recv_server_key_exchange(conn)
 +			: tls_recv_server_key_exchange(conn);
  		next_state = TLS_state_certificate_request;
  		break;
  
-@@ -3533,7 +3538,9 @@ int tls12_do_client_handshake(TLS_CONNECT *conn)
+@@ -3533,7 +3552,9 @@ int tls12_do_client_handshake(TLS_CONNECT *conn)
  		break;
  
  	case TLS_state_client_key_exchange:
 -		ret = tls_send_client_key_exchange(conn);
-+		ret = conn->cipher_suite == TLS_cipher_ecc_sm4_gcm_sm3
++		ret = tls12_cipher_suite_is_ecc(conn->cipher_suite)
 +			? tlcp_send_client_key_exchange(conn)
 +			: tls_send_client_key_exchange(conn);
  		if (conn->client_certificate_verify)
  			next_state = TLS_state_certificate_verify;
  		else	next_state = TLS_state_client_change_cipher_spec;
+@@ -3610,7 +3631,9 @@ int tls12_do_server_handshake(TLS_CONNECT *conn)
+ 		break;
+ 
+ 	case TLS_state_server_key_exchange:
+-		ret = tls_send_server_key_exchange(conn);
++		ret = tls12_cipher_suite_is_ecc(conn->cipher_suite)
++			? tlcp_send_server_key_exchange(conn)
++			: tls_send_server_key_exchange(conn);
+ 		if (conn->client_certificate_verify)
+ 			next_state = TLS_state_certificate_request;
+ 		else	next_state = TLS_state_server_hello_done;
+@@ -3634,7 +3657,9 @@ int tls12_do_server_handshake(TLS_CONNECT *conn)
+ 		break;
+ 
+ 	case TLS_state_client_key_exchange:
+-		ret = tls_recv_client_key_exchange(conn);
++		ret = tls12_cipher_suite_is_ecc(conn->cipher_suite)
++			? tlcp_recv_client_key_exchange(conn)
++			: tls_recv_client_key_exchange(conn);
+ 		if (conn->client_certificate_verify)
+ 			next_state = TLS_state_certificate_verify;
+ 		else	next_state = TLS_state_client_change_cipher_spec;
+diff --git a/src/tls13.c b/src/tls13.c
+index 2e726380..4b66b149 100644
+--- a/src/tls13.c
++++ b/src/tls13.c
+@@ -47,6 +47,8 @@ const size_t tls13_signature_algorithms_cnt =
+ 	sizeof(tls13_signature_algorithms)/sizeof(tls13_signature_algorithms[0]);
+ 
+ const int tls13_cipher_suites[] = {
++	TLS_cipher_ecc_sm4_gcm_sm3,
++	TLS_cipher_ecc_sm4_cbc_sm3,
+ 	TLS_cipher_sm4_gcm_sm3,
+ #ifdef ENABLE_SM4_CCM
+ 	TLS_cipher_sm4_ccm_sm3,
+@@ -370,6 +372,8 @@ int tls13_record_encrypt(int cipher_suite, const BLOCK_CIPHER_KEY *key, const ui
+ 	uint8_t *enced_record, size_t *enced_recordlen)
+ {
+ 	switch (cipher_suite) {
++	case TLS_cipher_ecc_sm4_gcm_sm3:
++	case TLS_cipher_ecc_sm4_cbc_sm3:
+ 	case TLS_cipher_sm4_gcm_sm3:
+ 	case TLS_cipher_aes_128_gcm_sha256:
+ 		if (tls13_gcm_encrypt(key, iv,
+@@ -413,6 +417,8 @@ int tls13_record_decrypt(int cipher_suite, const BLOCK_CIPHER_KEY *key, const ui
+ 	int record_type;
+ 
+ 	switch (cipher_suite) {
++	case TLS_cipher_ecc_sm4_gcm_sm3:
++	case TLS_cipher_ecc_sm4_cbc_sm3:
+ 	case TLS_cipher_sm4_gcm_sm3:
+ 	case TLS_cipher_aes_128_gcm_sha256:
+ 		if (tls13_gcm_decrypt(key, iv,
+diff --git a/src/tls_cert.c b/src/tls_cert.c
+index 47735744..15162243 100644
+--- a/src/tls_cert.c
++++ b/src/tls_cert.c
+@@ -16,6 +16,7 @@
+ #include <string.h>
+ #include <gmssl/rand.h>
+ #include <gmssl/x509.h>
++#include <gmssl/x509_ext.h>
+ #include <gmssl/error.h>
+ #include <gmssl/endian.h>
+ #include <gmssl/mem.h>
+@@ -25,6 +26,7 @@
+ #include <gmssl/pem.h>
+ #include <gmssl/tls.h>
+ 
++static int tlcp_cert_chain_check_order(const uint8_t *certs, size_t certslen);
+ 
+ static int tls_cert_issuer_match_subject(const uint8_t *cert, size_t certlen,
+ 	const uint8_t *issuer_cert, size_t issuer_certlen)
+@@ -44,6 +46,37 @@ static int tls_cert_issuer_match_subject(const uint8_t *cert, size_t certlen,
+ 	return 1;
+ }
+ 
++static int tls_cert_is_encryption_cert(const uint8_t *cert, size_t certlen)
++{
++	int ret;
++	int critical;
++	const uint8_t *exts;
++	size_t extslen;
++	const uint8_t *val;
++	size_t vlen;
++	int bits;
++
++	if (!cert || !certlen) {
++		error_print();
++		return -1;
++	}
++	if ((ret = x509_cert_get_exts(cert, certlen, &exts, &extslen)) != 1) {
++		if (ret) error_print();
++		return ret;
++	}
++	if ((ret = x509_exts_get_ext_by_oid(exts, extslen, OID_ce_key_usage,
++		&critical, &val, &vlen)) != 1) {
++		if (ret) error_print();
++		return ret;
++	}
++	if (x509_key_usage_from_der(&bits, &val, &vlen) != 1
++		|| asn1_length_is_zero(vlen) != 1) {
++		error_print();
++		return -1;
++	}
++	return (bits & X509_KU_KEY_ENCIPHERMENT) ? 1 : 0;
++}
++
+ static int tls_cert_chain_check_order(const uint8_t *certs, size_t certslen)
+ {
+ 	const uint8_t *cert;
+@@ -196,10 +229,22 @@ int tls_ctx_add_certificate_list_and_key(TLS_CTX *ctx, const char *chainfile,
+ 		error_print();
+ 		return -1;
+ 	}
+-	if (tls_cert_chain_check_order(certs, certslen) != 1) {
+-		fclose(certfp);
+-		error_print();
+-		return -1;
++	{
++		int is_dual = 0;
++		if (x509_certs_get_cert_by_index(certs, certslen, 1, &cert, &certlen) == 1) {
++			is_dual = tls_cert_is_encryption_cert(cert, certlen);
++			if (is_dual < 0) {
++				fclose(certfp);
++				error_print();
++				return -1;
++			}
++		}
++		if ((is_dual ? tlcp_cert_chain_check_order(certs, certslen)
++			: tls_cert_chain_check_order(certs, certslen)) != 1) {
++			fclose(certfp);
++			error_print();
++			return -1;
++		}
+ 	}
+ 
+ 	// add private key to ctx->x509_keys
+@@ -241,14 +286,35 @@ int tls_ctx_add_certificate_list_and_key(TLS_CTX *ctx, const char *chainfile,
+ 		error_print();
+ 		return -1;
+ 	}
++	if (x509_certs_get_cert_by_index(certs, certslen, 1, &cert, &certlen) == 1) {
++		int enc_ret = tls_cert_is_encryption_cert(cert, certlen);
++		if (enc_ret < 0) {
++			x509_key_cleanup(&ctx->x509_keys[key_idx]);
++			fclose(certfp);
++			fclose(keyfp);
++			error_print();
++			return -1;
++		}
++		if (enc_ret == 1) {
++			if (x509_cert_get_subject_public_key(cert, certlen, &public_key) != 1
++				|| x509_private_key_from_file(&ctx->enc_keys[key_idx],
++					public_key.algor, keypass, keyfp) != 1
++				|| x509_public_key_equ(&ctx->enc_keys[key_idx], &public_key) != 1) {
++				x509_key_cleanup(&ctx->x509_keys[key_idx]);
++				x509_key_cleanup(&ctx->enc_keys[key_idx]);
++				fclose(certfp);
++				fclose(keyfp);
++				error_print();
++				return -1;
++			}
++		}
++	}
+ 	cert_chain_len = 0;
+ 	tls_uint24_to_bytes((uint24_t)certslen, &cert_chain, &cert_chain_len);
+ 	cert_chain_len += certslen;
+ 	ctx->cert_chains_len += cert_chain_len;
+ 	ctx->x509_keys_cnt++;
+ 
+-	// TODO: if the second cert is entity's sm2 encryption cert, try to read private key from keyfp
+-
+ 	fclose(certfp);
+ 	fclose(keyfp);
+ 	return 1;
 diff --git a/src/tls_vrf.c b/src/tls_vrf.c
-index 9289b2ee..7e1a7c49 100644
+index 9289b2ee..87673460 100644
 --- a/src/tls_vrf.c
 +++ b/src/tls_vrf.c
-@@ -368,14 +368,23 @@ int tls_cert_chain_verify(
+@@ -368,14 +368,24 @@ int tls_cert_chain_verify(
  
  	switch (protocol) {
  	case TLS_protocol_tls12:
@@ -112,7 +411,8 @@ index 9289b2ee..7e1a7c49 100644
 -			ca_names, ca_names_len,
 -			host_name, host_name_len,
 -			verify_result, selected_sig_alg);
-+		if (cipher_suite == TLS_cipher_ecc_sm4_gcm_sm3) {
++		if (cipher_suite == TLS_cipher_ecc_sm4_cbc_sm3
++			|| cipher_suite == TLS_cipher_ecc_sm4_gcm_sm3) {
 +			ret = tlcp_cert_chain_match(cert_chain_type, cipher_suite,
 +				cert_chain, cert_chain_len,
 +				signature_algorithms, signature_algorithms_cnt,
@@ -132,14 +432,15 @@ index 9289b2ee..7e1a7c49 100644
  		break;
  	case TLS_protocol_tlcp:
  		ret = tlcp_cert_chain_match(cert_chain_type, cipher_suite,
-@@ -409,7 +418,9 @@ int tls_cert_chain_verify(
+@@ -409,7 +419,10 @@ int tls_cert_chain_verify(
  	}
  
  	if (verify_chain) {
 -		if (protocol == TLS_protocol_tlcp
 +		if ((protocol == TLS_protocol_tlcp
 +			|| (protocol == TLS_protocol_tls12
-+				&& cipher_suite == TLS_cipher_ecc_sm4_gcm_sm3))
++				&& (cipher_suite == TLS_cipher_ecc_sm4_cbc_sm3
++					|| cipher_suite == TLS_cipher_ecc_sm4_gcm_sm3)))
  			&& (cert_chain_type == X509_cert_chain_server
  				|| (cert_chain_type == X509_cert_chain_client
  					&& tls_cipher_suite_is_tlcp_ecdhe(cipher_suite)))) {

@@ -21,6 +21,7 @@ test("public profiles expose the required protocol and cipher suite names", () =
       cipherSuite: "TLS_ECC_SM4_GCM_SM3",
       cipherSuites: [
         "TLS_ECC_SM4_GCM_SM3",
+        "TLS_ECC_SM4_CBC_SM3",
         "TLS_ECDHE_SM4_GCM_SM3",
         "TLS_ECDHE_SM4_CBC_SM3"
       ],
@@ -29,6 +30,8 @@ test("public profiles expose the required protocol and cipher suite names", () =
       protocol: "TLS 1.3",
       cipherSuite: "TLS_SM4_GCM_SM3",
       cipherSuites: [
+        "TLS_ECC_SM4_GCM_SM3",
+        "TLS_ECC_SM4_CBC_SM3",
         "TLS_SM4_GCM_SM3",
         "TLS_SM4_CCM_SM3",
       ],
@@ -40,8 +43,11 @@ test("TLS 1.3 exposes the SM4-CCM suite 0x00C7", () => {
   assert.ok(PROFILES.tls13.cipherSuites.includes("TLS_SM4_CCM_SM3"));
 });
 
-test("TLS 1.2 and TLS 1.3 include ECC SM4/GCM compatibility suites", () => {
-  assert.ok(PROFILES.tls12.cipherSuites.includes("TLS_ECC_SM4_GCM_SM3"));
+test("TLS 1.2 and TLS 1.3 include ECC SM4/GCM and SM4/CBC compatibility suites", () => {
+  for (const profile of ["tls12", "tls13"]) {
+    assert.ok(PROFILES[profile].cipherSuites.includes("TLS_ECC_SM4_GCM_SM3"));
+    assert.ok(PROFILES[profile].cipherSuites.includes("TLS_ECC_SM4_CBC_SM3"));
+  }
 });
 
 test("request validates options before starting native work", () => {

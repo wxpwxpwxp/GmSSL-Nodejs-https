@@ -6,5 +6,6 @@ under the Apache License, Version 2.0; a copy is included in LICENSE.
 
 This project applies patches/gmssl-certificate-validation.patch to the
 upstream GmSSL files src/x509_cer.c and src/x509_ext.c, and
-patches/gmssl-tls12-ecc.patch to src/tls12.c, src/tlcp.c, src/tls_vrf.c, and
-include/gmssl/tls.h. The patches are included in this distribution.
+patches/gmssl-tls12-ecc.patch to include/gmssl/tls.h, src/tlcp.c, src/tls.c,
+src/tls12.c, src/tls13.c, src/tls_cert.c, and src/tls_vrf.c. The patches are
+included in this distribution.

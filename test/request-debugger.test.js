@@ -56,6 +56,7 @@ test("RequestDebugger logs safe request and CA diagnostics and returns the respo
     const events = parseEvents(lines);
     assert.deepEqual(events[0].request.candidateCipherSuites, [
       "TLS_ECC_SM4_GCM_SM3",
+      "TLS_ECC_SM4_CBC_SM3",
       "TLS_ECDHE_SM4_GCM_SM3",
       "TLS_ECDHE_SM4_CBC_SM3",
     ]);
