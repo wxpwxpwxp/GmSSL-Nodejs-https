@@ -5,8 +5,8 @@ This project exposes an asynchronous Node.js client API backed by the GmSSL C TL
 | Profile | Protocol | National cipher suites offered |
 | --- | --- | --- |
 | `tlcp` | TLCP 1.1 | `TLS_ECC_SM4_GCM_SM3` (`E0 53`), `TLS_ECC_SM4_CBC_SM3` (`E0 13`) |
-| `tls12` | TLS 1.2 | `TLS_ECDHE_SM4_GCM_SM3` (`E0 51`), `TLS_ECDHE_SM4_CBC_SM3` (`E0 11`) |
-| `tls13` | TLS 1.3 | `TLS_SM4_GCM_SM3` (`00 C6`), `TLS_SM4_CCM_SM3` (`00 C7`) |
+| `tls12` | TLS 1.2 | `TLS_ECC_SM4_GCM_SM3` (`E0 53`), `TLS_ECDHE_SM4_GCM_SM3` (`E0 51`), `TLS_ECDHE_SM4_CBC_SM3` (`E0 11`), `TLS_ECC_SM4_CBC_SM3` (`E0 13`) |
+| `tls13` | TLS 1.3 | `TLS_ECC_SM4_GCM_SM3` (`E0 53`), `TLS_SM4_GCM_SM3` (`00 C6`), `TLS_SM4_CCM_SM3` (`00 C7`) |
 
 For each request, the client tries the compatible suites for the selected profile in order, opening a fresh TLS connection for each handshake attempt. It stops at the first successful handshake and sends the HTTP request only once, after negotiation, so a failed handshake cannot replay the application request. GCM is tried before CBC, with CBC retained as a fallback. TLCP ECDHE suites are included; GmSSL may reject their local initialization when the client has no signing/encryption certificate pair, after which the request proceeds to the next candidate. TLS 1.3 CCM (`TLS_SM4_CCM_SM3`, `0x00C7`) is included when supported by the linked GmSSL build. The negotiated suite is returned as `response.cipherSuite`, and the tried suites as `response.attemptedCipherSuites`. The client requires trusted CA certificates and verifies the peer certificate against `serverName` (which defaults to `host`); certificate verification cannot be disabled through this API.
 

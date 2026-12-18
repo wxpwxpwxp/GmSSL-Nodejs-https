@@ -55,8 +55,10 @@ test("RequestDebugger logs safe request and CA diagnostics and returns the respo
     assert.doesNotMatch(output, /hidden|not-a-real-certificate/);
     const events = parseEvents(lines);
     assert.deepEqual(events[0].request.candidateCipherSuites, [
+      "TLS_ECC_SM4_GCM_SM3",
       "TLS_ECDHE_SM4_GCM_SM3",
       "TLS_ECDHE_SM4_CBC_SM3",
+      "TLS_ECC_SM4_CBC_SM3",
     ]);
     assert.equal(events[0].request.serverName, "example.test");
     assert.equal(events[0].request.target.queryParameterCount, 1);

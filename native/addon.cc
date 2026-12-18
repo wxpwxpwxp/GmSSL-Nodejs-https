@@ -451,11 +451,14 @@ std::vector<int> GetCipherSuites(const std::string& profile) {
     };
   } else if (profile == "tls12") {
     candidates = {
+        TLS_cipher_ecc_sm4_gcm_sm3,
         TLS_cipher_ecdhe_sm4_gcm_sm3,
         TLS_cipher_ecdhe_sm4_cbc_sm3,
+        TLS_cipher_ecc_sm4_cbc_sm3,
     };
   } else {
     candidates = {
+        TLS_cipher_ecc_sm4_gcm_sm3,
         TLS_cipher_sm4_gcm_sm3,
         TLS_cipher_sm4_ccm_sm3,
     };
