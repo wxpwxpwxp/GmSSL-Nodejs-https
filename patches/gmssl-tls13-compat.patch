@@ -1,0 +1,58 @@
+diff --git a/src/tls13.c b/src/tls13.c
+index 4b66b14..f0d001a 100644
+--- a/src/tls13.c
++++ b/src/tls13.c
+@@ -4062,7 +4062,13 @@ int tls13_send_client_hello(TLS_CONNECT *conn)
+ 		}
+ 
+ 		// legacy_session_id
+-		conn->session_id_len = 0;
++		conn->session_id_len = 32;
++		if (tls13_random_generate(conn->session_id) != 1) {
++			error_print();
++			return -1;
++		}
++		legacy_session_id = conn->session_id;
++		legacy_session_id_len = conn->session_id_len;
+ 
+ 
+ 		// exts in CH (RFC 8446 page 37), only oid_filter not in CH
+@@ -4105,6 +4111,13 @@ int tls13_send_client_hello(TLS_CONNECT *conn)
+ 			}
+ 		}
+ 
++		// ec_point_formats
++		if (tls_ec_point_formats_ext_to_bytes(
++			ec_point_formats, ec_point_formats_cnt, &pexts, &extslen) != 1) {
++			error_print();
++			return -1;
++		}
++
+ 		// signature_algorithms
+ 		if (conn->ctx->signature_algorithms_cnt) {
+ 			if (tls_signature_algorithms_ext_to_bytes(conn->ctx->signature_algorithms,
+@@ -4702,8 +4715,8 @@ int tls13_send_client_hello_again(TLS_CONNECT *conn)
+ 	if(conn->verbose) tls_trace("send ClientHello again\n");
+ 
+ 	if (!conn->recordlen) {
+-		const uint8_t *legacy_session_id = NULL;
+-		size_t legacy_session_id_len = 0;
++		const uint8_t *legacy_session_id = conn->session_id;
++		size_t legacy_session_id_len = conn->session_id_len;
+ 		uint8_t exts[TLS_MAX_EXTENSIONS_SIZE];
+ 		uint8_t *pexts = exts;
+ 		size_t extslen = 0;
+@@ -4737,6 +4750,13 @@ int tls13_send_client_hello_again(TLS_CONNECT *conn)
+ 			}
+ 		}
+ 
++		// ec_point_formats
++		if (tls_ec_point_formats_ext_to_bytes(
++			ec_point_formats, ec_point_formats_cnt, &pexts, &extslen) != 1) {
++			error_print();
++			return -1;
++		}
++
+ 		// signature_algorithms
+ 		if (conn->ctx->signature_algorithms_cnt) {
+ 			if (tls_signature_algorithms_ext_to_bytes(conn->ctx->signature_algorithms,

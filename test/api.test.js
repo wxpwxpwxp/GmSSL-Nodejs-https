@@ -23,17 +23,22 @@ test("public profiles expose the required protocol and cipher suite names", () =
         "TLS_ECC_SM4_GCM_SM3",
         "TLS_ECC_SM4_CBC_SM3",
         "TLS_ECDHE_SM4_GCM_SM3",
-        "TLS_ECDHE_SM4_CBC_SM3"
+        "TLS_ECDHE_SM4_CBC_SM3",
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256",
+        "TLS_ECDHE_ECDSA_WITH_AES_128_CCM",
       ],
     },
     tls13: {
       protocol: "TLS 1.3",
       cipherSuite: "TLS_SM4_GCM_SM3",
       cipherSuites: [
-        "TLS_ECC_SM4_GCM_SM3",
-        "TLS_ECC_SM4_CBC_SM3",
         "TLS_SM4_GCM_SM3",
         "TLS_SM4_CCM_SM3",
+        "TLS_ECC_SM4_GCM_SM3",
+        "TLS_ECC_SM4_CBC_SM3",
+        "TLS_AES_128_GCM_SHA256",
+        "TLS_AES_128_CCM_SHA256",
       ],
     },
   });

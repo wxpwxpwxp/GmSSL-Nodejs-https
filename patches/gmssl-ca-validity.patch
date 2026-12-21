@@ -1,0 +1,17 @@
+diff --git a/src/x509_cer.c b/src/x509_cer.c
+index 4df89d0..d02e1a5 100644
+--- a/src/x509_cer.c
++++ b/src/x509_cer.c
+@@ -1894,8 +1894,10 @@ int x509_cert_check(const uint8_t *cert, size_t certlen, int cert_type)
+ 		return -1; // FIXME: 通过宏设置错误？还是返回一个错误原因，让应用判断？
+ 	}
+ 
+-	/* Only the pinned GMCRT test CAs may exceed the default validity limit. */
+-	if (x509_cert_is_pinned_gmcrt_test_ca(cert, certlen, cert_type)) {
++	/* CA certificates may use long validity periods like mainstream trust stores. */
++	if (cert_type == X509_cert_ca || cert_type == X509_cert_root_ca) {
++		max_validity = 50 * 365 * 86400;
++	} else if (x509_cert_is_pinned_gmcrt_test_ca(cert, certlen, cert_type)) {
+ 		max_validity *= 3;
+ 	}
+ 

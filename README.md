@@ -5,10 +5,10 @@ This project exposes an asynchronous Node.js client API backed by the GmSSL C TL
 | Profile | Protocol | National cipher suites offered |
 | --- | --- | --- |
 | `tlcp` | TLCP 1.1 | `TLS_ECC_SM4_GCM_SM3` (`E0 53`), `TLS_ECC_SM4_CBC_SM3` (`E0 13`) |
-| `tls12` | TLS 1.2 | `TLS_ECC_SM4_GCM_SM3` (`E0 53`), `TLS_ECC_SM4_CBC_SM3` (`E0 13`), `TLS_ECDHE_SM4_GCM_SM3` (`E0 51`), `TLS_ECDHE_SM4_CBC_SM3` (`E0 11`) |
-| `tls13` | TLS 1.3 | `TLS_ECC_SM4_GCM_SM3` (`E0 53`), `TLS_ECC_SM4_CBC_SM3` (`E0 13`), `TLS_SM4_GCM_SM3` (`00 C6`), `TLS_SM4_CCM_SM3` (`00 C7`) |
+| `tls12` | TLS 1.2 | `TLS_ECC_SM4_GCM_SM3` (`E0 53`), `TLS_ECC_SM4_CBC_SM3` (`E0 13`), `TLS_ECDHE_SM4_GCM_SM3` (`E0 51`), `TLS_ECDHE_SM4_CBC_SM3` (`E0 11`), `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` (`C0 2B`), `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256` (`C0 23`), `TLS_ECDHE_ECDSA_WITH_AES_128_CCM` (`C0 AC`) |
+| `tls13` | TLS 1.3 | `TLS_ECC_SM4_GCM_SM3` (`E0 53`), `TLS_ECC_SM4_CBC_SM3` (`E0 13`), `TLS_SM4_GCM_SM3` (`00 C6`), `TLS_SM4_CCM_SM3` (`00 C7`), `TLS_AES_128_GCM_SHA256` (`13 01`), `TLS_AES_128_CCM_SHA256` (`13 04`) |
 
-For each request, the client tries the compatible suites for the selected profile in order, opening a fresh TLS connection for each handshake attempt. It stops at the first successful handshake and sends the HTTP request only once, after negotiation, so a failed handshake cannot replay the application request. TLS 1.2 tries the ECC suites (GCM then CBC) for servers using the SM2 dual-certificate key-transport handshake, then falls back to the ECDHE suites (GCM then CBC). TLCP ECDHE suites are included; GmSSL may reject their local initialization when the client has no signing/encryption certificate pair, after which the request proceeds to the next candidate. TLS 1.3 also tries ECC SM4 GCM/CBC compatibility suites before the native TLS 1.3 suites, and CCM (`TLS_SM4_CCM_SM3`, `0x00C7`) is included when supported by the linked GmSSL build. The negotiated suite is returned as `response.cipherSuite`, and the tried suites as `response.attemptedCipherSuites`. The client requires trusted CA certificates and verifies the peer certificate against `serverName` (which defaults to `host`); certificate verification cannot be disabled through this API.
+For each request, the client tries the compatible suites for the selected profile in order, opening a fresh TLS connection for each handshake attempt. It stops at the first successful handshake and sends the HTTP request only once, after negotiation, so a failed handshake cannot replay the application request. TLS 1.2 tries the ECC suites (GCM then CBC) for servers using the SM2 dual-certificate key-transport handshake, then falls back to the ECDHE SM4 suites and finally the ECDSA/AES suites using secp256r1. TLCP ECDHE suites are included; GmSSL may reject their local initialization when the client has no signing/encryption certificate pair, after which the request proceeds to the next candidate. TLS 1.3 also tries ECC SM4 GCM/CBC compatibility suites before the native TLS 1.3 SM4 and AES suites. Both SM2 and secp256r1 groups and both SM2 and ECDSA signature algorithms are offered, and TLS 1.3 sends key shares for both groups. The negotiated suite is returned as `response.cipherSuite`, and the tried suites as `response.attemptedCipherSuites`. The client requires trusted CA certificates and verifies the peer certificate against `serverName` (which defaults to `host`); certificate verification cannot be disabled through this API.
 
 ## Runtime platforms and prebuilds
 
@@ -78,7 +78,13 @@ their SHA-256 fingerprints. The TLS suite compatibility patch routes the
 dual-certificate key-transport handshake while retaining TLS 1.2
 record/version handling, adds SM2 dual-certificate key loading for TLS 1.2
 servers, and exposes the ECC suite identifiers as SM4-GCM/SM3 compatibility
-aliases under TLS 1.3. All other CA certificates retain GmSSL's default
+aliases under TLS 1.3. The TLS 1.3 compatibility patch sends and echoes a
+32-byte legacy session ID and includes `ec_point_formats` so GmSSL's
+ClientHello matches mainstream browser behavior. The handshake-record patch
+allows a TLS record to contain multiple handshake messages or to fragment a
+handshake message across records. The hostname-check patch matches all
+SubjectAltName DNS entries (including wildcards) and IPv4 IP Address entries,
+so certificates for IP-based access verify correctly. All other CA certificates retain GmSSL's default
 validity limit, and the certificate dates are still checked.
 
 ## Node.js API
@@ -116,9 +122,11 @@ Options:
 - `port`: optional; defaults to `443`.
 - `serverName`: optional; SNI and certificate hostname, defaults to `host`.
 - `caCert`: PEM file containing trusted CA certificates. Use this or `caDirectory`.
-- `caDirectory`: directory containing trusted CA `.pem`, `.crt`, or `.cer` files. The directory is scanned recursively; its certificates are combined into a cached bundle under the operating system's temporary directory and reused for requests to the same directory. GmSSL uses the matching issuer certificates while verifying the server chain. Call `await clearCaCache()` after changing CA files; it waits for active requests to finish and removes the cache so the next request rebuilds it.
+- `caDirectory`: directory containing trusted CA `.pem`, `.crt`, or `.cer` files. The directory is scanned recursively; its certificates are combined into a cached bundle under the operating system's temporary directory and reused for requests to the same directory. Duplicate certificates are removed. Root, intermediate, signing, and encryption certificates can all be kept in the directory; GmSSL uses the matching issuer certificates from the bundle while verifying the server chain, including completing a missing intermediate certificate. Call `await clearCaCache()` after changing CA files; it waits for active requests to finish and removes the cache so the next request rebuilds it.
 - `data`: required; non-empty string or `Buffer` to send as TLS application data. For HTTPS, provide a complete HTTP/1.x request.
 - `timeoutMs`: optional; defaults to `10000`, maximum `120000`.
+- `clientCert` / `clientKey` / `clientKeyPass`: optional client certificate chain, private key PEM, and private-key password for mutual TLS. For TLCP dual certificates, `clientCert` must contain the signing certificate, encryption certificate, and any intermediate certificates in order, and `clientKey` must contain the signing private key followed by the encryption private key.
+- `clientSignCert` / `clientSignKey` / `clientEncCert` / `clientEncKey`: alternative to `clientCert` / `clientKey` for separate TLCP signing and encryption certificate/key files. The package combines them into the required dual-certificate chain and key order automatically.
 
 When neither option is provided, `GMSSL_CA_DIR` is used as the default trusted certificate directory. If both `caCert` and `caDirectory` are set, `request()` throws. Populate the directory only with CA certificates you trust; this option does not download certificates or disable chain and hostname verification.
 
@@ -140,13 +148,13 @@ const result = await request({
 });
 ```
 
-The addon returns `{ data: Buffer, protocol: string, cipherSuite: string, attemptedCipherSuites: string[] }`. It reads until the peer sends TLS `close_notify`, uses a 16 MiB response limit, and rejects truncated TLS connections. Requests run on Node's async-work queue rather than blocking the JavaScript event loop.
+The addon returns `{ data: Buffer, protocol: string, cipherSuite: string, attemptedCipherSuites: string[] }`. It reads until the peer sends TLS `close_notify` or closes the TCP connection after sending response data, uses a 16 MiB response limit, and rejects truncation before any response data is received. Requests run on Node's async-work queue rather than blocking the JavaScript event loop.
 
 Run the API profile tests with `npm test`.
 
 ## Probing remote TLS support
 
-`probe(options)` performs TLS handshakes only, without sending application data, and reports which TLCP/TLS profiles and cipher suites the remote server accepts. It tries every profile in `PROFILES` and every candidate cipher suite for each profile using the same SNI, hostname, and CA certificate verification settings as `request()`.
+`probe(options)` performs TLS handshakes only, without sending application data, and reports which TLCP/TLS profiles and cipher suites the remote server accepts. It tries every GmSSL profile in `PROFILES` and every candidate cipher suite for each profile using the same SNI, hostname, and CA certificate verification settings as `request()`. It also probes the standard TLS 1.0, 1.1, 1.2, and 1.3 cipher suites used by mainstream and national-security browsers (ECDHE/DHE/RSA with AES-GCM, AES-CBC, and CHACHA20-POLY1305) through Node.js/OpenSSL. For `tls12` and `tls13` requests, if all GmSSL suites fail, `request()` automatically retries with the equivalent standard OpenSSL backend.
 
 ```js
 const { probe } = require("@lxrwwxp/gmssl-nodejs-https");
@@ -181,9 +189,10 @@ Options:
 - `port`: optional; defaults to `443`.
 - `serverName`: optional; SNI and certificate hostname, defaults to `host`.
 - `caCert` or `caDirectory`: trusted CA source, using the same cache and `GMSSL_CA_DIR` fallback behavior as `request()`.
+- `clientCert` / `clientKey` / `clientKeyPass` or `clientSignCert` / `clientSignKey` / `clientEncCert` / `clientEncKey`: optional client credentials for servers that require mutual TLS or TLCP dual-certificate authentication.
 - `timeoutMs`: optional; total time budget for the scan, defaults to `10000`, maximum `120000`.
 
-The result contains `{ host, port, serverName, protocols, cipherSuites, attempts }`. `protocols` and `cipherSuites` are unique lists derived from successful handshakes. Each entry in `attempts` contains the attempted `profile`, expected `protocol`, candidate `cipherSuite`, and `supported`; successful entries also include `negotiatedProtocol` and `negotiatedCipherSuite`, while failed entries include an `error` message. A TLS handshake that fails certificate verification is reported as unsupported for that attempt. Run the included example with `npm run start:probe`; it accepts `GMSSL_HOST`, `GMSSL_PORT`, `GMSSL_SERVER_NAME`, `GMSSL_CA_DIR`, and `GMSSL_TIMEOUT_MS`.
+The result contains `{ host, port, serverName, protocols, cipherSuites, attempts }`. `protocols` and `cipherSuites` are unique lists derived from successful handshakes. Each entry in `attempts` contains the `backend` (`gmssl` or `standard`), attempted `profile`, expected `protocol`, candidate `cipherSuite`, and `supported`; successful entries also include `negotiatedProtocol` and `negotiatedCipherSuite`, while failed entries include an `error` message. GmSSL failures include the handshake state, error category, certificate verification result, any plaintext server TLS alert, and the concise GmSSL internal call trace; standard TLS failures include the OpenSSL error text. A TLS handshake that fails certificate verification is reported as unsupported for that attempt. Run the included example with `npm run start:probe`; it accepts `GMSSL_HOST`, `GMSSL_PORT`, `GMSSL_SERVER_NAME`, `GMSSL_CA_DIR`, and `GMSSL_TIMEOUT_MS`.
 
 ## Axios-compatible API
 

@@ -5,7 +5,13 @@ at revision 24ae482701a7b124826c382fffc55c19f76d475d. GmSSL is licensed
 under the Apache License, Version 2.0; a copy is included in LICENSE.
 
 This project applies patches/gmssl-certificate-validation.patch to the
-upstream GmSSL files src/x509_cer.c and src/x509_ext.c, and
+upstream GmSSL files src/x509_cer.c and src/x509_ext.c,
+patches/gmssl-ca-validity.patch to src/x509_cer.c,
 patches/gmssl-tls12-ecc.patch to include/gmssl/tls.h, src/tlcp.c, src/tls.c,
-src/tls12.c, src/tls13.c, src/tls_cert.c, and src/tls_vrf.c. The patches are
-included in this distribution.
+src/tls12.c, src/tls13.c, src/tls_cert.c, and src/tls_vrf.c,
+patches/gmssl-tls13-compat.patch to src/tls13.c,
+patches/gmssl-handshake-record.patch to include/gmssl/tls.h and src/tls.c,
+patches/gmssl-record-encryption-flag.patch to src/tls12.c and src/tls13.c,
+patches/gmssl-hostname-check.patch to src/tls13.c, and
+patches/gmssl-tlcp-optional-ske.patch to src/tlcp.c.
+The patches are included in this distribution.

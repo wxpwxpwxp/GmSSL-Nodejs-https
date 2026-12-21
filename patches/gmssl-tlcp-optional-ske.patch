@@ -1,0 +1,92 @@
+diff --git a/src/tlcp.c b/src/tlcp.c
+index 53e6a9a..59aae57 100644
+--- a/src/tlcp.c
++++ b/src/tlcp.c
+@@ -945,6 +945,13 @@ int tlcp_recv_server_key_exchange(TLS_CONNECT *conn)
+ 	if (conn->verbose)
+ 		tls_record_print(stderr, 0, 0, conn->cipher_suite, conn->record, conn->recordlen);
+ 
++	if (tlcp_cipher_suite_is_ecc(conn->cipher_suite)
++		&& conn->recordlen >= 6
++		&& tls_record_type(conn->record) == TLS_record_handshake
++		&& conn->record[5] != TLS_handshake_server_key_exchange) {
++		return 0;
++	}
++
+ 	if (digest_update(&conn->dgst_ctx, conn->record + 5, conn->recordlen - 5) != 1) {
+ 		error_print();
+ 		return -1;
+@@ -1135,6 +1142,64 @@ int tlcp_recv_certificate_request(TLS_CONNECT *conn)
+ 	return 1;
+ }
+ 
++static int tlcp_recv_server_hello_done(TLS_CONNECT *conn)
++{
++	int ret;
++	int handshake_type;
++	const uint8_t *data;
++	size_t datalen;
++
++	if (conn->verbose) tls_trace("recv ServerHelloDone\n");
++
++	for (;;) {
++		if ((ret = tls_recv_record(conn)) != 1) {
++			if (ret != TLS_ERROR_RECV_AGAIN) {
++				error_print();
++			}
++			return ret;
++		}
++		if (tls_record_protocol(conn->record) != conn->protocol) {
++			error_print();
++			tls_send_alert(conn, TLS_alert_unexpected_message);
++			return -1;
++		}
++		if (conn->verbose)
++			tls_record_print(stderr, 0, 0, conn->cipher_suite, conn->record, conn->recordlen);
++
++		if (tls_record_get_handshake(conn->record, &handshake_type, &data, &datalen) != 1
++			|| (handshake_type != TLS_handshake_server_hello_done
++				&& handshake_type != TLS_handshake_hello_request)
++			|| data != NULL || datalen != 0) {
++			error_print();
++			tls_send_alert(conn, TLS_alert_unexpected_message);
++			return -1;
++		}
++
++		if (handshake_type == TLS_handshake_hello_request) {
++			tls_clean_record(conn);
++			continue;
++		}
++		break;
++	}
++
++	if (digest_update(&conn->dgst_ctx, conn->record + 5, conn->recordlen - 5) != 1) {
++		error_print();
++		return -1;
++	}
++	if (conn->verbose)
++		tls_handshake_digest_print(stderr, 0, 0, "ServerHelloDone", &conn->dgst_ctx);
++
++	if (tls_update_transcript(conn, conn->record) != 1) {
++		error_print();
++		return -1;
++	}
++
++	if (conn->client_certs_len)
++		sm2_sign_update(&conn->sign_ctx, conn->record + 5, conn->recordlen - 5);
++
++	return 1;
++}
++
+ int tlcp_send_client_key_exchange(TLS_CONNECT *conn)
+ {
+ 	int ret;
+@@ -2321,7 +2386,7 @@ int tlcp_do_client_handshake(TLS_CONNECT *conn)
+ 		break;
+ 
+ 	case TLS_state_server_hello_done:
+-		ret = tls_recv_server_hello_done(conn);
++		ret = tlcp_recv_server_hello_done(conn);
+ 		if (conn->client_certificate_verify)
+ 			next_state = TLS_state_client_certificate;
+ 		else	next_state = TLS_state_client_key_exchange;

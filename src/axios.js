@@ -491,6 +491,19 @@ function buildRequest(config) {
   if (config.caDirectory !== undefined) {
     nativeOptions.caDirectory = config.caDirectory;
   }
+  for (const name of [
+    "clientCert",
+    "clientKey",
+    "clientKeyPass",
+    "clientSignCert",
+    "clientSignKey",
+    "clientEncCert",
+    "clientEncKey",
+  ]) {
+    if (config[name] !== undefined) {
+      nativeOptions[name] = config[name];
+    }
+  }
 
   return { method, parsedUrl, nativeOptions };
 }

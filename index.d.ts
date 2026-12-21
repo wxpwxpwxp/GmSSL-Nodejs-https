@@ -1,4 +1,6 @@
 export type TransportProfile = "tlcp" | "tls12" | "tls13";
+export type ProbeProfile = TransportProfile | "tls11" | "tls10";
+export type ProbeBackend = "gmssl" | "standard";
 export type AxiosMethod =
   | "delete"
   | "get"
@@ -22,7 +24,17 @@ export interface AxiosSearchParams {
 export type AxiosParams = Record<string, unknown> | AxiosSearchParams;
 export type AxiosResolved<T> = T extends PromiseLike<infer Value> ? AxiosResolved<Value> : T;
 
-export interface LegacyRequestOptions {
+export interface ClientCertificateOptions {
+  clientCert?: string;
+  clientKey?: string;
+  clientKeyPass?: string;
+  clientSignCert?: string;
+  clientSignKey?: string;
+  clientEncCert?: string;
+  clientEncKey?: string;
+}
+
+export interface LegacyRequestOptions extends ClientCertificateOptions {
   profile: TransportProfile;
   host: string;
   port?: number;
@@ -33,7 +45,7 @@ export interface LegacyRequestOptions {
   timeoutMs?: number;
 }
 
-export interface ProbeOptions {
+export interface ProbeOptions extends ClientCertificateOptions {
   host: string;
   port?: number;
   serverName?: string;
@@ -43,7 +55,8 @@ export interface ProbeOptions {
 }
 
 export interface ProbeAttempt {
-  profile: TransportProfile;
+  backend: ProbeBackend;
+  profile: ProbeProfile;
   protocol: string;
   cipherSuite: string;
   supported: boolean;
@@ -68,7 +81,7 @@ export interface NativeResponse {
   attemptedCipherSuites: string[];
 }
 
-export interface AxiosRequestConfig<D = unknown> {
+export interface AxiosRequestConfig<D = unknown> extends ClientCertificateOptions {
   url?: string;
   method?: AxiosMethod | string;
   baseURL?: string;

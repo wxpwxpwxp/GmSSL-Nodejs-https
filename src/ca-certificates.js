@@ -63,6 +63,19 @@ async function findCertificateFiles(directory) {
   return files;
 }
 
+function dedupeCertificates(certificates) {
+  const seen = new Set();
+  const unique = [];
+  for (const certificate of certificates) {
+    const key = certificate.replace(/\r\n/g, "\n").trim();
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(certificate);
+    }
+  }
+  return unique;
+}
+
 async function createCaBundle(directory) {
   if (typeof directory !== "string" || directory.length === 0) {
     throw new TypeError("options.caDirectory must be a non-empty directory path.");
@@ -83,7 +96,8 @@ async function createCaBundle(directory) {
     certificates.push(...matches);
   }
 
-  const contents = `${certificates.join("\n")}\n`;
+  const selected = dedupeCertificates(certificates);
+  const contents = `${selected.join("\n")}\n`;
   const cacheKey = crypto
     .createHash("sha256")
     .update(path.resolve(directory))

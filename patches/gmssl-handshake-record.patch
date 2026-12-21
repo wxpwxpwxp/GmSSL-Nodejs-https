@@ -1,0 +1,223 @@
+diff --git a/include/gmssl/tls.h b/include/gmssl/tls.h
+index 43022ce..8dad47b 100644
+--- a/include/gmssl/tls.h
++++ b/include/gmssl/tls.h
+@@ -1372,6 +1372,12 @@ typedef struct {
+ 	// 65281. renegotiation_info (TLS 1.2 only)
+ 	int secure_renegotiation;
+ 
++	// Pending handshake messages split from TLS records
++	uint8_t handshake_pending[TLS_MAX_RECORD_SIZE];
++	size_t handshake_pending_len;
++	uint8_t handshake_pending_protocol[2];
++	int recv_cipher_active;
++
+ } TLS_CONNECT;
+ 
+ 
+diff --git a/src/tls.c b/src/tls.c
+index 4fb8910..2bfe55b 100644
+--- a/src/tls.c
++++ b/src/tls.c
+@@ -2194,17 +2194,98 @@ int tls_send_record(TLS_CONNECT *conn)
+ 	return 1;
+ }
+ 
++static int tls_present_pending_handshake(TLS_CONNECT *conn)
++{
++	uint8_t *pending = conn->handshake_pending;
++	size_t pending_len = conn->handshake_pending_len;
++	size_t msg_datalen;
++	size_t msg_len;
++
++	if (pending_len < 4) {
++		return 0;
++	}
++	msg_datalen = ((size_t)pending[1] << 16)
++		| ((size_t)pending[2] << 8)
++		| (size_t)pending[3];
++	msg_len = 4 + msg_datalen;
++	if (msg_len > TLS_MAX_RECORD_SIZE - 5 || pending_len < msg_len) {
++		return 0;
++	}
++
++	conn->record[0] = TLS_record_handshake;
++	conn->record[1] = conn->handshake_pending_protocol[0];
++	conn->record[2] = conn->handshake_pending_protocol[1];
++	conn->record[3] = (uint8_t)(msg_len >> 8);
++	conn->record[4] = (uint8_t)msg_len;
++	memcpy(conn->record + 5, pending, msg_len);
++	conn->recordlen = 5 + msg_len;
++	conn->record_offset = conn->recordlen;
++
++	if (pending_len > msg_len) {
++		memmove(pending, pending + msg_len, pending_len - msg_len);
++	}
++	conn->handshake_pending_len = pending_len - msg_len;
++	return 1;
++}
++
+ int tls_recv_record(TLS_CONNECT *conn)
+ {
+ 	size_t left;
+ 	tls_ret_t n;
+ 
+-	if (conn->recordlen) {
+-		return 1;
+-	}
++	for (;;) {
++		if (conn->recordlen) {
++			return 1;
++		}
++		if (tls_present_pending_handshake(conn)) {
++			return 1;
++		}
++
++		if (conn->record_offset < 5) {
++			left = 5 - conn->record_offset;
++			while (left) {
++				n = tls_socket_recv(conn->sock, conn->record + conn->record_offset, left, 0);
++				if (n < 0) {
++					int err = tls_socket_get_error();
++					tls_socket_err_t type = tls_socket_get_error_type(err, 1);
++					if (type == TLS_SOCKET_ERR_WANT_READ) {
++						return TLS_ERROR_RECV_AGAIN;
++					} else if (type == TLS_SOCKET_ERR_INTERRUPTED) {
++						continue;
++					} else {
++						error_print();
++						// TODO: check the usage of OpenSSL SSL_ERR_SYSCALL
++						// if applications such as Nginx, HTTPD do not use this error, we just return -1
++						return TLS_ERROR_SYSCALL;
++					}
++				} else if (n == 0) {
++					return TLS_ERROR_TCP_CLOSED;
++				}
++				conn->record_offset += n;
++				left -= n;
++			}
++		}
+ 
+-	if (conn->record_offset < 5) {
+-		left = 5 - conn->record_offset;
++		if (conn->record_offset == 5) {
++			if (!tls_record_type_name(tls_record_type(conn->record))) {
++				error_print();
++				return -1;
++			}
++			if (!tls_protocol_name(tls_record_protocol(conn->record))) {
++				error_print();
++				return -1;
++			}
++			if (tls_record_length(conn->record) > TLS_MAX_RECORD_SIZE) {
++				error_print();
++				return -1;
++			}
++		}
++
++		if (conn->record_offset >= tls_record_length(conn->record)) {
++			error_print();
++			return -1;
++		}
++		left = tls_record_length(conn->record) - conn->record_offset;
+ 		while (left) {
+ 			n = tls_socket_recv(conn->sock, conn->record + conn->record_offset, left, 0);
+ 			if (n < 0) {
+@@ -2216,8 +2297,6 @@ int tls_recv_record(TLS_CONNECT *conn)
+ 					continue;
+ 				} else {
+ 					error_print();
+-					// TODO: check the usage of OpenSSL SSL_ERR_SYSCALL
+-					// if applications such as Nginx, HTTPD do not use this error, we just return -1
+ 					return TLS_ERROR_SYSCALL;
+ 				}
+ 			} else if (n == 0) {
+@@ -2226,55 +2305,46 @@ int tls_recv_record(TLS_CONNECT *conn)
+ 			conn->record_offset += n;
+ 			left -= n;
+ 		}
+-	}
+ 
+-	if (conn->record_offset == 5) {
+-		if (!tls_record_type_name(tls_record_type(conn->record))) {
+-			error_print();
+-			return -1;
+-		}
+-		if (!tls_protocol_name(tls_record_protocol(conn->record))) {
+-			error_print();
+-			return -1;
+-		}
+-		if (tls_record_length(conn->record) > TLS_MAX_RECORD_SIZE) {
+-			error_print();
+-			return -1;
+-		}
+-	}
++		conn->recordlen = conn->record_offset;
+ 
+-	if (conn->record_offset >= tls_record_length(conn->record)) {
+-		error_print();
+-		return -1;
+-	}
+-	left = tls_record_length(conn->record) - conn->record_offset;
+-	while (left) {
+-		n = tls_socket_recv(conn->sock, conn->record + conn->record_offset, left, 0);
+-		if (n < 0) {
+-			int err = tls_socket_get_error();
+-			tls_socket_err_t type = tls_socket_get_error_type(err, 1);
+-			if (type == TLS_SOCKET_ERR_WANT_READ) {
+-				return TLS_ERROR_RECV_AGAIN;
+-			} else if (type == TLS_SOCKET_ERR_INTERRUPTED) {
++		if (!conn->recv_cipher_active
++			&& tls_record_type(conn->record) == TLS_record_handshake) {
++			const size_t payload_len = tls_record_data_length(conn->record);
++			const uint8_t *payload = tls_record_data(conn->record);
++			if (payload_len >= 4) {
++				const size_t first_len = 4
++					+ (((size_t)payload[1] << 16)
++						| ((size_t)payload[2] << 8)
++						| (size_t)payload[3]);
++				if (conn->handshake_pending_len == 0 && first_len == payload_len) {
++					return 1;
++				}
++				if (conn->handshake_pending_len == 0) {
++					conn->handshake_pending_protocol[0] = conn->record[1];
++					conn->handshake_pending_protocol[1] = conn->record[2];
++				}
++				if (conn->handshake_pending_len + payload_len
++					> sizeof(conn->handshake_pending)) {
++					error_print();
++					return -1;
++				}
++				memcpy(conn->handshake_pending + conn->handshake_pending_len,
++					payload, payload_len);
++				conn->handshake_pending_len += payload_len;
++				conn->recordlen = 0;
++				conn->record_offset = 0;
++				if (tls_present_pending_handshake(conn)) {
++					return 1;
++				}
+ 				continue;
+-			} else {
+-				error_print();
+-				return TLS_ERROR_SYSCALL;
+ 			}
+-		} else if (n == 0) {
+-			return TLS_ERROR_TCP_CLOSED;
+ 		}
+-		conn->record_offset += n;
+-		left -= n;
+-
+-	}
+-
+-	conn->recordlen = conn->record_offset;
+ 
++		// 应该判断是否为Alert这种异常状况
+ 
+-	// 应该判断是否为Alert这种异常状况
+-
+-	return 1;
++		return 1;
++	}
+ }
+ 
+ 

@@ -27,8 +27,8 @@ async function main() {
       ? `supported (${attempt.negotiatedProtocol} / ${attempt.negotiatedCipherSuite})`
       : `unsupported (${attempt.error})`;
     console.log(
-      `  ${attempt.profile.padEnd(5)} ${attempt.protocol.padEnd(9)} ` +
-        `${attempt.cipherSuite}: ${status}`,
+      `  ${attempt.backend.padEnd(8)} ${attempt.profile.padEnd(5)} ` +
+        `${attempt.protocol.padEnd(9)} ${attempt.cipherSuite}: ${status}`,
     );
   }
 }
