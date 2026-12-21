@@ -33,6 +33,34 @@ export interface LegacyRequestOptions {
   timeoutMs?: number;
 }
 
+export interface ProbeOptions {
+  host: string;
+  port?: number;
+  serverName?: string;
+  caCert?: string;
+  caDirectory?: string;
+  timeoutMs?: number;
+}
+
+export interface ProbeAttempt {
+  profile: TransportProfile;
+  protocol: string;
+  cipherSuite: string;
+  supported: boolean;
+  negotiatedProtocol?: string;
+  negotiatedCipherSuite?: string;
+  error?: string;
+}
+
+export interface ProbeResult {
+  host: string;
+  port: number;
+  serverName: string;
+  protocols: string[];
+  cipherSuites: string[];
+  attempts: ProbeAttempt[];
+}
+
 export interface NativeResponse {
   data: Uint8Array;
   protocol: string;
@@ -196,6 +224,7 @@ export const PROFILES: Readonly<
   >
 >;
 export function request(options: LegacyRequestOptions): Promise<NativeResponse>;
+export function probe(options: ProbeOptions): Promise<ProbeResult>;
 export function clearCaCache(): Promise<void>;
 export const axios: AxiosInstance;
 export function create(config?: AxiosRequestConfig): AxiosInstance;

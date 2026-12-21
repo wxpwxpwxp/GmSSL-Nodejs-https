@@ -144,6 +144,47 @@ The addon returns `{ data: Buffer, protocol: string, cipherSuite: string, attemp
 
 Run the API profile tests with `npm test`.
 
+## Probing remote TLS support
+
+`probe(options)` performs TLS handshakes only, without sending application data, and reports which TLCP/TLS profiles and cipher suites the remote server accepts. It tries every profile in `PROFILES` and every candidate cipher suite for each profile using the same SNI, hostname, and CA certificate verification settings as `request()`.
+
+```js
+const { probe } = require("@lxrwwxp/gmssl-nodejs-https");
+
+async function main() {
+  const result = await probe({
+    host: "example.com",
+    port: 443,
+    serverName: "example.com",
+    caDirectory: "./certs/trusted-roots",
+    timeoutMs: 10000,
+  });
+
+  console.log(result.protocols);
+  console.log(result.cipherSuites);
+  for (const attempt of result.attempts) {
+    console.log(
+      attempt.profile,
+      attempt.cipherSuite,
+      attempt.supported,
+      attempt.negotiatedProtocol || attempt.error,
+    );
+  }
+}
+
+main().catch(console.error);
+```
+
+Options:
+
+- `host`: required; a hostname or IPv4 address.
+- `port`: optional; defaults to `443`.
+- `serverName`: optional; SNI and certificate hostname, defaults to `host`.
+- `caCert` or `caDirectory`: trusted CA source, using the same cache and `GMSSL_CA_DIR` fallback behavior as `request()`.
+- `timeoutMs`: optional; total time budget for the scan, defaults to `10000`, maximum `120000`.
+
+The result contains `{ host, port, serverName, protocols, cipherSuites, attempts }`. `protocols` and `cipherSuites` are unique lists derived from successful handshakes. Each entry in `attempts` contains the attempted `profile`, expected `protocol`, candidate `cipherSuite`, and `supported`; successful entries also include `negotiatedProtocol` and `negotiatedCipherSuite`, while failed entries include an `error` message. A TLS handshake that fails certificate verification is reported as unsupported for that attempt. Run the included example with `npm run start:probe`; it accepts `GMSSL_HOST`, `GMSSL_PORT`, `GMSSL_SERVER_NAME`, `GMSSL_CA_DIR`, and `GMSSL_TIMEOUT_MS`.
+
 ## Axios-compatible API
 
 The package provides a separate Axios-like `axios` export while preserving the

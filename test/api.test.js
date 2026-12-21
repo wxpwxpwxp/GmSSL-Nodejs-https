@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { PROFILES, request } = require("../src/index");
+const { PROFILES, probe, request } = require("../src/index");
 
 test("public profiles expose the required protocol and cipher suite names", () => {
   assert.deepEqual(PROFILES, {
@@ -52,4 +52,12 @@ test("TLS 1.2 and TLS 1.3 include ECC SM4/GCM and SM4/CBC compatibility suites",
 
 test("request validates options before starting native work", () => {
   assert.throws(() => request({}), /options\.profile must be tlcp, tls12, or tls13/);
+});
+
+test("probe validates options before starting native work", () => {
+  assert.throws(() => probe({}), /options\.host must be a non-empty hostname/);
+  assert.throws(
+    () => probe({ host: "localhost", caCert: "ca.pem", caDirectory: "./ca" }),
+    /Specify either options\.caCert or options\.caDirectory, not both/,
+  );
 });

@@ -3,16 +3,22 @@ import {
   clearCaCache,
   create,
   isAxiosError,
+  probe,
   request,
   RequestDebugger,
   type AxiosRequestConfig,
   type AxiosResponse,
+  type ProbeResult,
 } from "..";
 
 const legacy = request({
   profile: "tlcp",
   host: "localhost",
   data: "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+});
+const probeResult: Promise<ProbeResult> = probe({
+  host: "localhost",
+  caDirectory: "./certs/trusted-roots",
 });
 const config: AxiosRequestConfig<{ name: string }> = {
   baseURL: "https://localhost",
@@ -36,6 +42,7 @@ const clearCache: () => Promise<void> = clearCaCache;
 const requestDebugger: RequestDebugger = new RequestDebugger({ checkTcp: false });
 
 void legacy;
+void probeResult;
 void response;
 void getResponse;
 void callableResponse;

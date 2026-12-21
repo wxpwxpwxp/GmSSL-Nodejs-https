@@ -4,7 +4,7 @@ const path = require("path");
 const { RequestDebugger } = require("..");
 
 async function main() {
-  const profile = process.env.GMSSL_PROFILE || "tls12";
+  const profile = process.env.GMSSL_PROFILE || "tlcp";
   const host = process.env.GMSSL_HOST || "test1.gmssl.cn";
   const port = Number(process.env.GMSSL_PORT || "443");
   const serverName = process.env.GMSSL_SERVER_NAME || host;

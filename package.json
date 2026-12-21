@@ -27,6 +27,7 @@
     "start": "node examples/request.js",
     "start:axios": "node examples/axios.js",
     "start:debugger": "node examples/debugger.js",
+    "start:probe": "node examples/probe.js",
     "start:cli": "node src/server.js",
     "test": "node --test && npm run test:types",
     "test:types": "tsc --noEmit --strict --target ES2019 --module commonjs --moduleResolution node test/types.test.ts",

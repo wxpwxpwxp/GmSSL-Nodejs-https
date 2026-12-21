@@ -29,15 +29,20 @@ constexpr size_t kMaxResponseBytes = 16 * 1024 * 1024;
 constexpr int kDefaultTimeoutMs = 10000;
 constexpr int kMaxTimeoutMs = 120000;
 
-struct RequestOptions {
-  std::string profile;
+struct ClientOptions {
   std::string host;
   std::string server_name;
   std::string ca_cert;
   int port = 443;
   int timeout_ms = kDefaultTimeoutMs;
+};
+
+struct RequestOptions : ClientOptions {
+  std::string profile;
   std::vector<uint8_t> request;
 };
+
+struct ProbeOptions : ClientOptions {};
 
 struct RequestWork {
   napi_deferred deferred = nullptr;
@@ -47,6 +52,26 @@ struct RequestWork {
   std::string protocol;
   std::string cipher_suite;
   std::vector<std::string> attempted_cipher_suites;
+  std::string error;
+};
+
+struct ProbeAttemptResult {
+  std::string profile;
+  std::string protocol;
+  std::string cipher_suite;
+  bool supported = false;
+  std::string negotiated_protocol;
+  std::string negotiated_cipher_suite;
+  std::string error;
+};
+
+struct ProbeWork {
+  napi_deferred deferred = nullptr;
+  napi_async_work work = nullptr;
+  ProbeOptions options;
+  std::vector<ProbeAttemptResult> attempts;
+  std::vector<std::string> protocols;
+  std::vector<std::string> cipher_suites;
   std::string error;
 };
 
@@ -168,25 +193,12 @@ bool ReadRequestData(napi_env env, napi_value value, std::vector<uint8_t>* outpu
   return true;
 }
 
-bool ParseOptions(napi_env env, napi_value value, RequestOptions* options, std::string* error) {
-  napi_valuetype type;
-  if (napi_typeof(env, value, &type) != napi_ok || type != napi_object) {
-    *error = "request(options) requires an options object.";
-    return false;
-  }
-
+bool ParseClientOptions(
+    napi_env env,
+    napi_value value,
+    ClientOptions* options,
+    std::string* error) {
   napi_value property;
-  if (!GetProperty(env, value, "profile", &property) ||
-      !ReadString(env, property, &options->profile)) {
-    *error = "options.profile must be tlcp, tls12, or tls13.";
-    return false;
-  }
-  if (options->profile != "tlcp" && options->profile != "tls12" &&
-      options->profile != "tls13") {
-    *error = "options.profile must be tlcp, tls12, or tls13.";
-    return false;
-  }
-
   if (!GetProperty(env, value, "host", &property) ||
       !ReadString(env, property, &options->host) || options->host.empty() ||
       options->host.size() > 253) {
@@ -197,12 +209,6 @@ bool ParseOptions(napi_env env, napi_value value, RequestOptions* options, std::
   if (!GetProperty(env, value, "caCert", &property) ||
       !ReadString(env, property, &options->ca_cert) || options->ca_cert.empty()) {
     *error = "options.caCert must be a readable PEM trust certificate path.";
-    return false;
-  }
-
-  if (!GetProperty(env, value, "data", &property) ||
-      !ReadRequestData(env, property, &options->request)) {
-    *error = "options.data must be a non-empty string or Buffer no larger than 16 MiB.";
     return false;
   }
 
@@ -234,6 +240,47 @@ bool ParseOptions(napi_env env, napi_value value, RequestOptions* options, std::
   }
 
   return true;
+}
+
+bool ParseOptions(napi_env env, napi_value value, RequestOptions* options, std::string* error) {
+  napi_valuetype type;
+  if (napi_typeof(env, value, &type) != napi_ok || type != napi_object) {
+    *error = "request(options) requires an options object.";
+    return false;
+  }
+
+  napi_value property;
+  if (!GetProperty(env, value, "profile", &property) ||
+      !ReadString(env, property, &options->profile)) {
+    *error = "options.profile must be tlcp, tls12, or tls13.";
+    return false;
+  }
+  if (options->profile != "tlcp" && options->profile != "tls12" &&
+      options->profile != "tls13") {
+    *error = "options.profile must be tlcp, tls12, or tls13.";
+    return false;
+  }
+
+  if (!ParseClientOptions(env, value, options, error)) {
+    return false;
+  }
+
+  if (!GetProperty(env, value, "data", &property) ||
+      !ReadRequestData(env, property, &options->request)) {
+    *error = "options.data must be a non-empty string or Buffer no larger than 16 MiB.";
+    return false;
+  }
+
+  return true;
+}
+
+bool ParseProbeOptions(napi_env env, napi_value value, ProbeOptions* options, std::string* error) {
+  napi_valuetype type;
+  if (napi_typeof(env, value, &type) != napi_ok || type != napi_object) {
+    *error = "probe(options) requires an options object.";
+    return false;
+  }
+  return ParseClientOptions(env, value, options, error);
 }
 
 bool WaitForSocket(
@@ -477,6 +524,103 @@ std::vector<int> GetCipherSuites(const std::string& profile) {
   return supported;
 }
 
+bool InitializeSocketLibrary(std::string* error) {
+  std::call_once(socket_init_flag, []() {
+    socket_init_result = tls_socket_lib_init();
+  });
+  if (socket_init_result != 1) {
+    *error = "GmSSL socket initialization failed.";
+    return false;
+  }
+  return true;
+}
+
+const char* ProfileProtocolName(const std::string& profile) {
+  if (profile == "tlcp") {
+    return "TLCP 1.1";
+  }
+  if (profile == "tls12") {
+    return "TLS 1.2";
+  }
+  return "TLS 1.3";
+}
+
+bool RunHandshakeAttempt(
+    const ClientOptions& options,
+    const std::string& profile,
+    int cipher_suite,
+    const std::chrono::steady_clock::time_point& deadline,
+    TLS_CTX* context,
+    TLS_CONNECT* connection,
+    bool* context_initialized,
+    bool* connection_initialized,
+    tls_socket_t* socket,
+    std::string* error,
+    bool* retry_with_next_suite) {
+  *retry_with_next_suite = false;
+
+  if (tls_ctx_init(context, GetProtocol(profile), TLS_client_mode) != 1) {
+    *error = "GmSSL TLS context initialization failed.";
+    return false;
+  }
+  *context_initialized = true;
+
+  if (tls_ctx_set_cipher_suites(context, &cipher_suite, 1) != 1) {
+    *error = "GmSSL rejected cipher suite " +
+             std::string(tls_cipher_suite_name(cipher_suite)) + ".";
+    return false;
+  }
+  if (tls_ctx_set_ca_certificates(
+          context, options.ca_cert.c_str(), TLS_DEFAULT_VERIFY_DEPTH) != 1) {
+    *error = "GmSSL could not load or initialize the CA certificate file.";
+    return false;
+  }
+  if (profile != "tlcp") {
+    const int group = tls_named_curve_from_name("sm2p256v1");
+    const int signature = tls_signature_scheme_from_name("sm2sig_sm3");
+    if (group == 0 || signature == 0 ||
+        tls_ctx_set_supported_groups(context, &group, 1) != 1 ||
+        tls_ctx_set_signature_algorithms(context, &signature, 1) != 1) {
+      *error = "GmSSL could not configure SM2 key exchange and signature algorithms.";
+      return false;
+    }
+  }
+
+  if (tls_init(connection, context) != 1) {
+    *error = "GmSSL TLS connection initialization failed.";
+    *retry_with_next_suite = true;
+    return false;
+  }
+  *connection_initialized = true;
+  if (tls_set_hostname(connection, options.server_name.c_str()) != 1 ||
+      tls_set_server_name(connection) != 1) {
+    *error = "GmSSL could not configure certificate hostname verification and SNI.";
+    return false;
+  }
+
+  struct sockaddr_in address {};
+  if (tls_socket_get_addr(options.host.c_str(), options.port, &address) != 1) {
+    *error = "GmSSL could not resolve the host to an IPv4 address.";
+    return false;
+  }
+  if (tls_socket_create(socket, AF_INET, SOCK_STREAM, 0) != 1) {
+    *error = "GmSSL could not create a TCP socket.";
+    return false;
+  }
+  if (!ConnectSocket(*socket, address, deadline, error)) {
+    return false;
+  }
+  if (tls_set_socket(connection, *socket) != 1) {
+    *error = "GmSSL could not attach the TCP socket to the TLS connection.";
+    return false;
+  }
+  if (!DoHandshake(connection, deadline, error)) {
+    *retry_with_next_suite = true;
+    return false;
+  }
+  return true;
+}
+
 bool RunRequest(
     RequestWork* work,
     TLS_CTX* context,
@@ -487,72 +631,21 @@ bool RunRequest(
     int cipher_suite,
     const std::chrono::steady_clock::time_point& deadline,
     bool* retry_with_next_suite) {
-  *retry_with_next_suite = false;
-  std::call_once(socket_init_flag, []() {
-    socket_init_result = tls_socket_lib_init();
-  });
-  if (socket_init_result != 1) {
-    work->error = "GmSSL socket initialization failed.";
+  if (!InitializeSocketLibrary(&work->error)) {
     return false;
   }
-
-  if (tls_ctx_init(context, GetProtocol(work->options.profile), TLS_client_mode) != 1) {
-    work->error = "GmSSL TLS context initialization failed.";
-    return false;
-  }
-  *context_initialized = true;
-
-  if (tls_ctx_set_cipher_suites(context, &cipher_suite, 1) != 1) {
-    work->error = "GmSSL rejected cipher suite " +
-                  std::string(tls_cipher_suite_name(cipher_suite)) + ".";
-    return false;
-  }
-  if (tls_ctx_set_ca_certificates(
-          context, work->options.ca_cert.c_str(), TLS_DEFAULT_VERIFY_DEPTH) != 1) {
-    work->error = "GmSSL could not load or initialize the CA certificate file.";
-    return false;
-  }
-  if (work->options.profile != "tlcp") {
-    const int group = tls_named_curve_from_name("sm2p256v1");
-    const int signature = tls_signature_scheme_from_name("sm2sig_sm3");
-    if (group == 0 || signature == 0 ||
-        tls_ctx_set_supported_groups(context, &group, 1) != 1 ||
-        tls_ctx_set_signature_algorithms(context, &signature, 1) != 1) {
-      work->error = "GmSSL could not configure SM2 key exchange and signature algorithms.";
-      return false;
-    }
-  }
-
-  if (tls_init(connection, context) != 1) {
-    work->error = "GmSSL TLS connection initialization failed.";
-    *retry_with_next_suite = true;
-    return false;
-  }
-  *connection_initialized = true;
-  if (tls_set_hostname(connection, work->options.server_name.c_str()) != 1 ||
-      tls_set_server_name(connection) != 1) {
-    work->error = "GmSSL could not configure certificate hostname verification and SNI.";
-    return false;
-  }
-
-  struct sockaddr_in address {};
-  if (tls_socket_get_addr(work->options.host.c_str(), work->options.port, &address) != 1) {
-    work->error = "GmSSL could not resolve the host to an IPv4 address.";
-    return false;
-  }
-  if (tls_socket_create(socket, AF_INET, SOCK_STREAM, 0) != 1) {
-    work->error = "GmSSL could not create a TCP socket.";
-    return false;
-  }
-  if (!ConnectSocket(*socket, address, deadline, &work->error)) {
-    return false;
-  }
-  if (tls_set_socket(connection, *socket) != 1) {
-    work->error = "GmSSL could not attach the TCP socket to the TLS connection.";
-    return false;
-  }
-  if (!DoHandshake(connection, deadline, &work->error)) {
-    *retry_with_next_suite = true;
+  if (!RunHandshakeAttempt(
+          work->options,
+          work->options.profile,
+          cipher_suite,
+          deadline,
+          context,
+          connection,
+          context_initialized,
+          connection_initialized,
+          socket,
+          &work->error,
+          retry_with_next_suite)) {
     return false;
   }
   if (!SendRequest(connection, work->options.request, deadline, &work->error)) {
@@ -654,6 +747,245 @@ void ExecuteRequest(napi_env, void* data) {
   if (tls_socket_is_valid(socket)) {
     tls_socket_close(socket);
   }
+}
+
+void AddUnique(std::vector<std::string>* values, const std::string& value) {
+  if (std::find(values->begin(), values->end(), value) == values->end()) {
+    values->push_back(value);
+  }
+}
+
+void ExecuteProbe(napi_env, void* data) {
+  auto* work = static_cast<ProbeWork*>(data);
+  try {
+    if (!InitializeSocketLibrary(&work->error)) {
+      return;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(work->options.timeout_ms);
+    const char* profiles[] = {"tlcp", "tls12", "tls13"};
+    for (const char* profile : profiles) {
+      const std::vector<int> cipher_suites = GetCipherSuites(profile);
+      for (const int cipher_suite : cipher_suites) {
+        ProbeAttemptResult attempt;
+        attempt.profile = profile;
+        attempt.protocol = ProfileProtocolName(profile);
+        const char* suite_name = tls_cipher_suite_name(cipher_suite);
+        attempt.cipher_suite = suite_name ? suite_name : "unknown";
+
+        if (std::chrono::steady_clock::now() >= deadline) {
+          attempt.error = "Probe timed out before this cipher-suite attempt.";
+          work->attempts.push_back(std::move(attempt));
+          continue;
+        }
+
+        auto context = std::make_unique<TLS_CTX>();
+        auto connection = std::make_unique<TLS_CONNECT>();
+        bool context_initialized = false;
+        bool connection_initialized = false;
+        tls_socket_t socket = tls_socket_invalid();
+        std::string attempt_error;
+        bool retry_with_next_suite = false;
+
+        const bool succeeded = RunHandshakeAttempt(
+            work->options,
+            profile,
+            cipher_suite,
+            deadline,
+            context.get(),
+            connection.get(),
+            &context_initialized,
+            &connection_initialized,
+            &socket,
+            &attempt_error,
+            &retry_with_next_suite);
+
+        if (succeeded) {
+          attempt.supported = true;
+          const char* negotiated_protocol = tls_protocol_name(connection->protocol);
+          const char* negotiated_suite =
+              tls_cipher_suite_name(connection->cipher_suite);
+          attempt.negotiated_protocol =
+              negotiated_protocol ? negotiated_protocol : attempt.protocol;
+          attempt.negotiated_cipher_suite =
+              negotiated_suite ? negotiated_suite : attempt.cipher_suite;
+          AddUnique(&work->protocols, attempt.protocol);
+          AddUnique(&work->cipher_suites, attempt.negotiated_cipher_suite);
+        } else {
+          attempt.error =
+              attempt_error.empty() ? "GmSSL TLS handshake failed." : attempt_error;
+        }
+
+        if (connection_initialized) {
+          tls_cleanup(connection.get());
+        }
+        if (context_initialized) {
+          tls_ctx_cleanup(context.get());
+        }
+        if (tls_socket_is_valid(socket)) {
+          tls_socket_close(socket);
+        }
+        work->attempts.push_back(std::move(attempt));
+      }
+    }
+  } catch (const std::exception& exception) {
+    work->error = std::string("Native GmSSL probe failed: ") + exception.what();
+  } catch (...) {
+    work->error = "Native GmSSL probe failed with an unknown native exception.";
+  }
+}
+
+napi_value CreateStringArray(napi_env env, const std::vector<std::string>& values) {
+  napi_value array;
+  if (napi_create_array_with_length(env, values.size(), &array) != napi_ok) {
+    return nullptr;
+  }
+  for (size_t i = 0; i < values.size(); i++) {
+    napi_value item;
+    if (napi_create_string_utf8(
+            env, values[i].c_str(), values[i].size(), &item) != napi_ok ||
+        napi_set_element(env, array, static_cast<uint32_t>(i), item) != napi_ok) {
+      return nullptr;
+    }
+  }
+  return array;
+}
+
+napi_value CreateProbeResult(napi_env env, const ProbeWork& work) {
+  napi_value result;
+  napi_value host;
+  napi_value port;
+  napi_value server_name;
+  napi_value protocols;
+  napi_value cipher_suites;
+  napi_value attempts;
+  if (napi_create_object(env, &result) != napi_ok ||
+      napi_create_string_utf8(
+          env, work.options.host.c_str(), work.options.host.size(), &host) != napi_ok ||
+      napi_create_uint32(env, static_cast<uint32_t>(work.options.port), &port) != napi_ok ||
+      napi_create_string_utf8(
+          env,
+          work.options.server_name.c_str(),
+          work.options.server_name.size(),
+          &server_name) != napi_ok ||
+      napi_create_array_with_length(
+          env, work.attempts.size(), &attempts) != napi_ok ||
+      napi_set_named_property(env, result, "host", host) != napi_ok ||
+      napi_set_named_property(env, result, "port", port) != napi_ok ||
+      napi_set_named_property(env, result, "serverName", server_name) != napi_ok) {
+    return nullptr;
+  }
+
+  protocols = CreateStringArray(env, work.protocols);
+  cipher_suites = CreateStringArray(env, work.cipher_suites);
+  if (!protocols || !cipher_suites ||
+      napi_set_named_property(env, result, "protocols", protocols) != napi_ok ||
+      napi_set_named_property(env, result, "cipherSuites", cipher_suites) != napi_ok) {
+    return nullptr;
+  }
+
+  for (size_t i = 0; i < work.attempts.size(); i++) {
+    const ProbeAttemptResult& attempt = work.attempts[i];
+    napi_value attempt_object;
+    napi_value profile;
+    napi_value protocol;
+    napi_value cipher_suite;
+    napi_value supported;
+    if (napi_create_object(env, &attempt_object) != napi_ok ||
+        napi_create_string_utf8(
+            env, attempt.profile.c_str(), attempt.profile.size(), &profile) != napi_ok ||
+        napi_create_string_utf8(
+            env, attempt.protocol.c_str(), attempt.protocol.size(), &protocol) != napi_ok ||
+        napi_create_string_utf8(
+            env,
+            attempt.cipher_suite.c_str(),
+            attempt.cipher_suite.size(),
+            &cipher_suite) != napi_ok ||
+        napi_get_boolean(env, attempt.supported, &supported) != napi_ok ||
+        napi_set_named_property(env, attempt_object, "profile", profile) != napi_ok ||
+        napi_set_named_property(env, attempt_object, "protocol", protocol) != napi_ok ||
+        napi_set_named_property(env, attempt_object, "cipherSuite", cipher_suite) != napi_ok ||
+        napi_set_named_property(env, attempt_object, "supported", supported) != napi_ok) {
+      return nullptr;
+    }
+
+    if (attempt.supported) {
+      napi_value negotiated_protocol;
+      napi_value negotiated_cipher_suite;
+      if (napi_create_string_utf8(
+              env,
+              attempt.negotiated_protocol.c_str(),
+              attempt.negotiated_protocol.size(),
+              &negotiated_protocol) != napi_ok ||
+          napi_create_string_utf8(
+              env,
+              attempt.negotiated_cipher_suite.c_str(),
+              attempt.negotiated_cipher_suite.size(),
+              &negotiated_cipher_suite) != napi_ok ||
+          napi_set_named_property(
+              env, attempt_object, "negotiatedProtocol", negotiated_protocol) != napi_ok ||
+          napi_set_named_property(
+              env,
+              attempt_object,
+              "negotiatedCipherSuite",
+              negotiated_cipher_suite) != napi_ok) {
+        return nullptr;
+      }
+    } else {
+      napi_value error;
+      if (napi_create_string_utf8(
+              env, attempt.error.c_str(), attempt.error.size(), &error) != napi_ok ||
+          napi_set_named_property(env, attempt_object, "error", error) != napi_ok) {
+        return nullptr;
+      }
+    }
+
+    if (napi_set_element(
+            env, attempts, static_cast<uint32_t>(i), attempt_object) != napi_ok) {
+      return nullptr;
+    }
+  }
+
+  if (napi_set_named_property(env, result, "attempts", attempts) != napi_ok) {
+    return nullptr;
+  }
+  return result;
+}
+
+void CompleteProbe(napi_env env, napi_status status, void* data) {
+  auto* work = static_cast<ProbeWork*>(data);
+  if (status != napi_ok && work->error.empty()) {
+    work->error = "Node.js cancelled the native TLS probe.";
+  }
+
+  if (!work->error.empty()) {
+    napi_value error;
+    if (napi_create_string_utf8(env, work->error.c_str(), work->error.size(), &error) == napi_ok &&
+        napi_create_error(env, nullptr, error, &error) == napi_ok) {
+      napi_reject_deferred(env, work->deferred, error);
+    } else {
+      napi_value fallback_message;
+      napi_create_string_utf8(
+          env, "Native TLS probe failed.", NAPI_AUTO_LENGTH, &fallback_message);
+      napi_create_error(env, nullptr, fallback_message, &error);
+      napi_reject_deferred(env, work->deferred, error);
+    }
+  } else {
+    napi_value result = CreateProbeResult(env, *work);
+    if (result) {
+      napi_resolve_deferred(env, work->deferred, result);
+    } else {
+      napi_value error;
+      napi_create_string_utf8(
+          env, "Could not create the TLS probe result object.", NAPI_AUTO_LENGTH, &error);
+      napi_create_error(env, nullptr, error, &error);
+      napi_reject_deferred(env, work->deferred, error);
+    }
+  }
+
+  napi_delete_async_work(env, work->work);
+  delete work;
 }
 
 napi_value CreateResult(napi_env env, const RequestWork& work) {
@@ -764,11 +1096,46 @@ napi_value Request(napi_env env, napi_callback_info info) {
   return promise;
 }
 
+napi_value Probe(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok || argc != 1) {
+    return ThrowTypeError(env, "probe(options) requires exactly one options object.");
+  }
+
+  auto* work = new (std::nothrow) ProbeWork();
+  if (!work) {
+    return ThrowError(env, "Unable to allocate native TLS probe state.");
+  }
+  if (!ParseProbeOptions(env, argv[0], &work->options, &work->error)) {
+    const std::string error = work->error;
+    delete work;
+    return ThrowTypeError(env, error.c_str());
+  }
+
+  napi_value promise;
+  napi_value resource_name;
+  if (napi_create_promise(env, &work->deferred, &promise) != napi_ok ||
+      napi_create_string_utf8(env, "gmssl:probe", NAPI_AUTO_LENGTH, &resource_name) != napi_ok ||
+      napi_create_async_work(
+          env, nullptr, resource_name, ExecuteProbe, CompleteProbe, work, &work->work) != napi_ok) {
+    delete work;
+    return ThrowError(env, "Unable to create the asynchronous native TLS probe.");
+  }
+  if (napi_queue_async_work(env, work->work) != napi_ok) {
+    napi_delete_async_work(env, work->work);
+    delete work;
+    return ThrowError(env, "Unable to queue the asynchronous native TLS probe.");
+  }
+  return promise;
+}
+
 napi_value Initialize(napi_env env, napi_value exports) {
   napi_property_descriptor properties[] = {
       {"request", nullptr, Request, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"probe", nullptr, Probe, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
-  if (napi_define_properties(env, exports, 1, properties) != napi_ok) {
+  if (napi_define_properties(env, exports, 2, properties) != napi_ok) {
     return ThrowError(env, "Unable to initialize the GmSSL TLS addon.");
   }
   return exports;
