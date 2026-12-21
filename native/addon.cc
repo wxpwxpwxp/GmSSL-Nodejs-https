@@ -401,18 +401,26 @@ bool ReadRequestData(napi_env env, napi_value value, std::vector<uint8_t>* outpu
   return true;
 }
 
-bool IsNationalCipherSuite(int suite) {
-  switch (suite) {
-    case TLS_cipher_ecc_sm4_gcm_sm3:
-    case TLS_cipher_ecc_sm4_cbc_sm3:
-    case TLS_cipher_ecdhe_sm4_gcm_sm3:
-    case TLS_cipher_ecdhe_sm4_cbc_sm3:
-    case TLS_cipher_sm4_gcm_sm3:
-    case TLS_cipher_sm4_ccm_sm3:
-      return true;
-    default:
-      return false;
+int NationalCipherSuiteFromName(const std::string& name) {
+  if (name == "TLS_ECC_SM4_GCM_SM3") {
+    return TLS_cipher_ecc_sm4_gcm_sm3;
   }
+  if (name == "TLS_ECC_SM4_CBC_SM3") {
+    return TLS_cipher_ecc_sm4_cbc_sm3;
+  }
+  if (name == "TLS_ECDHE_SM4_GCM_SM3") {
+    return TLS_cipher_ecdhe_sm4_gcm_sm3;
+  }
+  if (name == "TLS_ECDHE_SM4_CBC_SM3") {
+    return TLS_cipher_ecdhe_sm4_cbc_sm3;
+  }
+  if (name == "TLS_SM4_GCM_SM3") {
+    return TLS_cipher_sm4_gcm_sm3;
+  }
+  if (name == "TLS_SM4_CCM_SM3") {
+    return TLS_cipher_sm4_ccm_sm3;
+  }
+  return 0;
 }
 
 bool ParseClientOptions(
@@ -467,8 +475,8 @@ bool ParseClientOptions(
       *error = "options.cipherSuites must contain non-empty cipher suite names.";
       return false;
     }
-    const int suite = tls_cipher_suite_from_name(name.c_str());
-    if (suite == 0 || !IsNationalCipherSuite(suite)) {
+    const int suite = NationalCipherSuiteFromName(name);
+    if (suite == 0) {
       *error = "options.cipherSuites contains an unsupported cipher suite: " + name;
       return false;
     }
@@ -1117,6 +1125,8 @@ void ExecuteRequest(napi_env, void* data) {
         work->attempted_cipher_suites.push_back(
             suite_name ? suite_name : "unknown");
         bool retry_with_next_suite = false;
+        StderrCapture capture;
+        capture.Start();
         const bool succeeded = RunRequest(
             work,
             context.get(),
@@ -1140,6 +1150,7 @@ void ExecuteRequest(napi_env, void* data) {
           tls_socket_close(socket);
           socket = tls_socket_invalid();
         }
+        capture.Stop();
 
         if (succeeded) {
           break;
@@ -1235,7 +1246,6 @@ void ExecuteProbe(napi_env, void* data) {
             &socket,
             &attempt_error,
             &retry_with_next_suite);
-        const std::string diagnostics = capture.Stop();
 
         if (succeeded) {
           attempt.supported = true;
@@ -1251,9 +1261,6 @@ void ExecuteProbe(napi_env, void* data) {
         } else {
           attempt.error =
               attempt_error.empty() ? "GmSSL TLS handshake failed." : attempt_error;
-          if (!diagnostics.empty()) {
-            attempt.error += " [gmssl: " + diagnostics + "]";
-          }
         }
 
         if (connection_initialized) {
@@ -1265,6 +1272,7 @@ void ExecuteProbe(napi_env, void* data) {
         if (tls_socket_is_valid(socket)) {
           tls_socket_close(socket);
         }
+        capture.Stop();
         work->attempts.push_back(std::move(attempt));
       }
     }
