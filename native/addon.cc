@@ -51,9 +51,7 @@ struct ClientOptions {
   std::string host;
   std::string server_name;
   std::string ca_cert;
-  std::string client_cert;
-  std::string client_key;
-  std::string client_key_pass;
+  std::vector<int> preferred_cipher_suites;
   int port = 443;
   int timeout_ms = kDefaultTimeoutMs;
 };
@@ -365,36 +363,6 @@ bool ReadOptionalInteger(
   return true;
 }
 
-bool ReadOptionalString(
-    napi_env env,
-    napi_value object,
-    const char* name,
-    bool* is_set,
-    std::string* output,
-    std::string* error,
-    const char* error_message) {
-  napi_value value;
-  if (!GetProperty(env, object, name, &value)) {
-    *error = error_message;
-    return false;
-  }
-  napi_valuetype type;
-  if (napi_typeof(env, value, &type) != napi_ok) {
-    *error = error_message;
-    return false;
-  }
-  if (type == napi_undefined) {
-    *is_set = false;
-    return true;
-  }
-  if (!ReadString(env, value, output)) {
-    *error = error_message;
-    return false;
-  }
-  *is_set = true;
-  return true;
-}
-
 bool ReadRequestData(napi_env env, napi_value value, std::vector<uint8_t>* output) {
   bool is_buffer = false;
   if (napi_is_buffer(env, value, &is_buffer) != napi_ok) {
@@ -431,6 +399,20 @@ bool ReadRequestData(napi_env env, napi_value value, std::vector<uint8_t>* outpu
   }
   output->resize(length);
   return true;
+}
+
+bool IsNationalCipherSuite(int suite) {
+  switch (suite) {
+    case TLS_cipher_ecc_sm4_gcm_sm3:
+    case TLS_cipher_ecc_sm4_cbc_sm3:
+    case TLS_cipher_ecdhe_sm4_gcm_sm3:
+    case TLS_cipher_ecdhe_sm4_cbc_sm3:
+    case TLS_cipher_sm4_gcm_sm3:
+    case TLS_cipher_sm4_ccm_sm3:
+      return true;
+    default:
+      return false;
+  }
 }
 
 bool ParseClientOptions(
@@ -479,49 +461,77 @@ bool ParseClientOptions(
     return false;
   }
 
-  bool has_client_cert = false;
-  bool has_client_key = false;
-  bool has_client_key_pass = false;
-  if (!ReadOptionalString(
-          env,
-          value,
-          "clientCert",
-          &has_client_cert,
-          &options->client_cert,
-          error,
-          "options.clientCert must be a non-empty PEM certificate path.")) {
+  auto add_cipher_suite_name = [&](napi_value item) -> bool {
+    std::string name;
+    if (!ReadString(env, item, &name) || name.empty()) {
+      *error = "options.cipherSuites must contain non-empty cipher suite names.";
+      return false;
+    }
+    const int suite = tls_cipher_suite_from_name(name.c_str());
+    if (suite == 0 || !IsNationalCipherSuite(suite)) {
+      *error = "options.cipherSuites contains an unsupported cipher suite: " + name;
+      return false;
+    }
+    if (std::find(
+            options->preferred_cipher_suites.begin(),
+            options->preferred_cipher_suites.end(),
+            suite) == options->preferred_cipher_suites.end()) {
+      options->preferred_cipher_suites.push_back(suite);
+    }
+    return true;
+  };
+
+  napi_value cipher_suite_property;
+  if (!GetProperty(env, value, "cipherSuite", &cipher_suite_property)) {
+    *error = "Unable to read options.cipherSuite.";
     return false;
   }
-  if (!ReadOptionalString(
-          env,
-          value,
-          "clientKey",
-          &has_client_key,
-          &options->client_key,
-          error,
-          "options.clientKey must be a non-empty PEM private-key path.")) {
+  napi_valuetype cipher_suite_type;
+  if (napi_typeof(env, cipher_suite_property, &cipher_suite_type) != napi_ok) {
+    *error = "options.cipherSuite must be a string when provided.";
     return false;
   }
-  if (!ReadOptionalString(
-          env,
-          value,
-          "clientKeyPass",
-          &has_client_key_pass,
-          &options->client_key_pass,
-          error,
-          "options.clientKeyPass must be a string when provided.")) {
+  if (cipher_suite_type != napi_undefined) {
+    if (!add_cipher_suite_name(cipher_suite_property)) {
+      return false;
+    }
+  }
+
+  napi_value cipher_suites_property;
+  if (!GetProperty(env, value, "cipherSuites", &cipher_suites_property)) {
+    *error = "Unable to read options.cipherSuites.";
     return false;
   }
-  if (has_client_cert != has_client_key) {
-    *error = "options.clientCert and options.clientKey must be provided together.";
+  napi_valuetype cipher_suites_type;
+  if (napi_typeof(env, cipher_suites_property, &cipher_suites_type) != napi_ok) {
+    *error = "options.cipherSuites must be a string or an array of strings when provided.";
     return false;
   }
-  if (has_client_cert && (options->client_cert.empty() || options->client_key.empty())) {
-    *error = "options.clientCert and options.clientKey must be non-empty paths.";
-    return false;
-  }
-  if (!has_client_key_pass) {
-    options->client_key_pass.clear();
+  if (cipher_suites_type != napi_undefined) {
+    if (cipher_suites_type == napi_string) {
+      if (!add_cipher_suite_name(cipher_suites_property)) {
+        return false;
+      }
+    } else {
+      bool is_array = false;
+      if (napi_is_array(env, cipher_suites_property, &is_array) != napi_ok ||
+          !is_array) {
+        *error = "options.cipherSuites must be a string or an array of strings when provided.";
+        return false;
+      }
+      uint32_t length = 0;
+      if (napi_get_array_length(env, cipher_suites_property, &length) != napi_ok) {
+        *error = "Unable to read options.cipherSuites.";
+        return false;
+      }
+      for (uint32_t i = 0; i < length; i++) {
+        napi_value item;
+        if (napi_get_element(env, cipher_suites_property, i, &item) != napi_ok ||
+            !add_cipher_suite_name(item)) {
+          return false;
+        }
+      }
+    }
   }
 
   return true;
@@ -864,7 +874,9 @@ int GetProtocol(const std::string& profile) {
   return TLS_protocol_tls13;
 }
 
-std::vector<int> GetCipherSuites(const std::string& profile) {
+std::vector<int> GetCipherSuites(
+    const std::string& profile,
+    const std::vector<int>& preferred) {
   std::vector<int> candidates;
   if (profile == "tlcp") {
     candidates = {
@@ -879,18 +891,13 @@ std::vector<int> GetCipherSuites(const std::string& profile) {
         TLS_cipher_ecc_sm4_cbc_sm3,
         TLS_cipher_ecdhe_sm4_gcm_sm3,
         TLS_cipher_ecdhe_sm4_cbc_sm3,
-        TLS_cipher_ecdhe_ecdsa_with_aes_128_gcm_sha256,
-        TLS_cipher_ecdhe_ecdsa_with_aes_128_cbc_sha256,
-        TLS_cipher_ecdhe_ecdsa_with_aes_128_ccm,
     };
   } else {
     candidates = {
-        TLS_cipher_sm4_gcm_sm3,
-        TLS_cipher_sm4_ccm_sm3,
         TLS_cipher_ecc_sm4_gcm_sm3,
         TLS_cipher_ecc_sm4_cbc_sm3,
-        TLS_cipher_aes_128_gcm_sha256,
-        TLS_cipher_aes_128_ccm_sha256,
+        TLS_cipher_sm4_gcm_sm3,
+        TLS_cipher_sm4_ccm_sm3,
     };
   }
 
@@ -903,7 +910,28 @@ std::vector<int> GetCipherSuites(const std::string& profile) {
       }
     }
   }
-  return supported;
+
+  std::vector<int> ordered;
+  auto add_unique = [&](int suite) {
+    if (std::find(ordered.begin(), ordered.end(), suite) == ordered.end()) {
+      ordered.push_back(suite);
+    }
+  };
+  auto locally_available = [&](int suite) {
+    return std::find(
+               tls_cipher_suites,
+               tls_cipher_suites + tls_cipher_suites_cnt,
+               suite) != tls_cipher_suites + tls_cipher_suites_cnt;
+  };
+  for (const int suite : preferred) {
+    if (locally_available(suite)) {
+      add_unique(suite);
+    }
+  }
+  for (const int suite : supported) {
+    add_unique(suite);
+  }
+  return ordered;
 }
 
 bool InitializeSocketLibrary(std::string* error) {
@@ -956,6 +984,7 @@ bool RunHandshakeAttempt(
   if (tls_ctx_set_cipher_suites(context, &cipher_suite, 1) != 1) {
     *error = "GmSSL rejected cipher suite " +
              std::string(tls_cipher_suite_name(cipher_suite)) + ".";
+    *retry_with_next_suite = true;
     return false;
   }
   if (tls_ctx_set_ca_certificates(
@@ -964,39 +993,12 @@ bool RunHandshakeAttempt(
     return false;
   }
   if (profile != "tlcp") {
-    int groups[2] = {0, 0};
-    size_t groups_cnt = 0;
-    int signatures[2] = {0, 0};
-    size_t signatures_cnt = 0;
-
-    const int sm2_group = tls_named_curve_from_name("sm2p256v1");
-    const int p256_group = tls_named_curve_from_name("prime256v1");
-    const int sm2_signature = tls_signature_scheme_from_name("sm2sig_sm3");
-    const int ecdsa_signature =
-        tls_signature_scheme_from_name("ecdsa_secp256r1_sha256");
-
-    if (sm2_group != 0) {
-      groups[groups_cnt++] = sm2_group;
-    }
-    if (p256_group != 0) {
-      groups[groups_cnt++] = p256_group;
-    }
-    if (sm2_signature != 0) {
-      signatures[signatures_cnt++] = sm2_signature;
-    }
-    if (ecdsa_signature != 0) {
-      signatures[signatures_cnt++] = ecdsa_signature;
-    }
-
-    if (groups_cnt == 0 || signatures_cnt == 0 ||
-        tls_ctx_set_supported_groups(context, groups, groups_cnt) != 1 ||
-        tls_ctx_set_signature_algorithms(context, signatures, signatures_cnt) != 1) {
-      *error = "GmSSL could not configure SM2/ECDSA key exchange and signature algorithms.";
-      return false;
-    }
-    if (profile == "tls13" &&
-        tls13_ctx_set_client_hello_key_exchanges_cnt(context, groups_cnt) != 1) {
-      *error = "GmSSL could not configure TLS 1.3 key exchange groups.";
+    const int group = tls_named_curve_from_name("sm2p256v1");
+    const int signature = tls_signature_scheme_from_name("sm2sig_sm3");
+    if (group == 0 || signature == 0 ||
+        tls_ctx_set_supported_groups(context, &group, 1) != 1 ||
+        tls_ctx_set_signature_algorithms(context, &signature, 1) != 1) {
+      *error = "GmSSL could not configure SM2 key exchange and signature algorithms.";
       return false;
     }
     char* alpn_protocols[] = {
@@ -1005,26 +1007,6 @@ bool RunHandshakeAttempt(
     if (tls_ctx_set_application_layer_protocol_negotiation(
             context, alpn_protocols, 1) != 1) {
       *error = "GmSSL could not configure application-layer protocols.";
-      return false;
-    }
-  }
-
-  if (!options.client_cert.empty()) {
-    if (profile == "tlcp") {
-      if (tls_ctx_set_tlcp_client_certificate_and_keys(
-              context,
-              options.client_cert.c_str(),
-              options.client_key.c_str(),
-              options.client_key_pass.c_str()) != 1) {
-        *error = "GmSSL could not load TLCP client dual certificate chain and private keys.";
-        return false;
-      }
-    } else if (tls_ctx_set_certificate_and_key(
-                   context,
-                   options.client_cert.c_str(),
-                   options.client_key.c_str(),
-                   options.client_key_pass.c_str()) != 1) {
-      *error = "GmSSL could not load client certificate chain and private key.";
       return false;
     }
   }
@@ -1122,7 +1104,8 @@ void ExecuteRequest(napi_env, void* data) {
   try {
     context = std::make_unique<TLS_CTX>();
     connection = std::make_unique<TLS_CONNECT>();
-    const std::vector<int> cipher_suites = GetCipherSuites(work->options.profile);
+    const std::vector<int> cipher_suites = GetCipherSuites(
+        work->options.profile, work->options.preferred_cipher_suites);
     if (cipher_suites.empty()) {
       work->error = "No supported cipher suites are available for the selected profile.";
     } else {
@@ -1215,7 +1198,8 @@ void ExecuteProbe(napi_env, void* data) {
                           std::chrono::milliseconds(work->options.timeout_ms);
     const char* profiles[] = {"tls13", "tls12", "tlcp"};
     for (const char* profile : profiles) {
-      const std::vector<int> cipher_suites = GetCipherSuites(profile);
+      const std::vector<int> cipher_suites = GetCipherSuites(
+          profile, work->options.preferred_cipher_suites);
       for (const int cipher_suite : cipher_suites) {
         ProbeAttemptResult attempt;
         attempt.profile = profile;

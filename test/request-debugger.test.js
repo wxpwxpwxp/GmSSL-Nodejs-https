@@ -59,9 +59,6 @@ test("RequestDebugger logs safe request and CA diagnostics and returns the respo
       "TLS_ECC_SM4_CBC_SM3",
       "TLS_ECDHE_SM4_GCM_SM3",
       "TLS_ECDHE_SM4_CBC_SM3",
-      "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
-      "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256",
-      "TLS_ECDHE_ECDSA_WITH_AES_128_CCM",
     ]);
     assert.equal(events[0].request.serverName, "example.test");
     assert.equal(events[0].request.target.queryParameterCount, 1);
