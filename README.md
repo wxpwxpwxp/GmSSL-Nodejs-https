@@ -10,6 +10,78 @@ This project exposes an asynchronous Node.js client API backed by the GmSSL C TL
 
 For each request, the client tries the compatible suites for the selected profile in order, opening a fresh TLS connection for each handshake attempt. It stops at the first successful handshake and sends the HTTP request only once, after negotiation, so a failed handshake cannot replay the application request. TLS 1.2 tries the ECC suites (GCM then CBC) for servers using the SM2 dual-certificate key-transport handshake, then falls back to the ECDHE SM4 suites (GCM then CBC). TLCP ECDHE suites are included; GmSSL may reject their local initialization when the client has no signing/encryption certificate pair, after which the request proceeds to the next candidate. TLS 1.3 also tries ECC SM4 GCM/CBC compatibility suites before the native TLS 1.3 SM4 suites. Both SM2 key exchange and SM2 signature algorithms are offered. The negotiated suite is returned as `response.cipherSuite`, and the tried suites as `response.attemptedCipherSuites`. The client requires trusted CA certificates and verifies the peer certificate against `serverName` (which defaults to `host`); certificate verification cannot be disabled through this API. Users can optionally set `cipherSuite` or `cipherSuites` to prioritize specific cipher suites; the specified suites are tried first, then the remaining suites for the selected profile are tried in order.
 
+## Installation
+
+```bash
+npm install @lxrwwxp/gmssl-nodejs-https
+```
+
+Prebuilt N-API binaries are included for Windows (`ia32`, `x64`, `arm64`), Linux (`x64`, `arm64`, glibc 2.28+), and macOS (`x64`, `arm64`), so no compiler or GmSSL development files are required on those platforms. For other platforms, build the addon from source as described in [Building](#building).
+
+## Node.js API
+
+`request(options)` sends application data through the native GmSSL TLS client and resolves with the decrypted response bytes plus negotiated protocol and cipher-suite names.
+
+```js
+const { request } = require("@lxrwwxp/gmssl-nodejs-https");
+
+async function main() {
+  const result = await request({
+    profile: "tls13",
+    host: "127.0.0.1",
+    port: 8443,
+    serverName: "localhost",
+    caDirectory: "./certs/trusted-roots",
+    data: Buffer.from(
+      "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+      "ascii",
+    ),
+    timeoutMs: 10000,
+  });
+
+  console.log(result.protocol, result.cipherSuite);
+  process.stdout.write(result.data);
+}
+
+main().catch(console.error);
+```
+
+Options:
+
+- `profile`: required; `tlcp`, `tls12`, or `tls13`.
+- `host`: required; a hostname or IPv4 address.
+- `port`: optional; defaults to `443`.
+- `serverName`: optional; SNI and certificate hostname, defaults to `host`.
+- `caCert`: PEM file containing trusted CA certificates. Use this or `caDirectory`.
+- `caDirectory`: directory containing trusted CA `.pem`, `.crt`, or `.cer` files. The directory is scanned recursively; its certificates are combined into a cached bundle under the operating system's temporary directory and reused for requests to the same directory. Duplicate certificates are removed. Root, intermediate, signing, and encryption certificates can all be kept in the directory; GmSSL uses the matching issuer certificates from the bundle while verifying the server chain, including completing a missing intermediate certificate. Call `await clearCaCache()` after changing CA files; it waits for active requests to finish and removes the cache so the next request rebuilds it.
+- `data`: required; non-empty string or `Buffer` to send as TLS application data. For HTTPS, provide a complete HTTP/1.x request.
+- `timeoutMs`: optional; defaults to `10000`, maximum `120000`.
+- `cipherSuite` / `cipherSuites`: optional cipher suite name or array of names to try first, before the remaining suites of the selected profile. Unknown suite names are rejected before connecting.
+
+When neither option is provided, `GMSSL_CA_DIR` is used as the default trusted certificate directory. If both `caCert` and `caDirectory` are set, `request()` throws. Populate the directory only with CA certificates you trust; this option does not download certificates or disable chain and hostname verification.
+
+Use the exported `clearCaCache()` method to remove cached CA bundles, for example during certificate rotation:
+
+```js
+const { clearCaCache } = require("@lxrwwxp/gmssl-nodejs-https");
+await clearCaCache();
+```
+
+```js
+const { request } = require("@lxrwwxp/gmssl-nodejs-https");
+
+const result = await request({
+  profile: "tlcp",
+  host: "example.com",
+  caDirectory: "C:/app/certificates/trusted-roots",
+  data: Buffer.from("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
+});
+```
+
+The addon returns `{ data: Buffer, protocol: string, cipherSuite: string, attemptedCipherSuites: string[] }`. It reads until the peer sends TLS `close_notify` or closes the TCP connection after sending response data, uses a 16 MiB response limit, and rejects truncation before any response data is received. Requests run on Node's async-work queue rather than blocking the JavaScript event loop.
+
+Run the API profile tests with `npm test`.
+
 ## Runtime platforms and prebuilds
 
 - Node.js 12 or later. The addon uses N-API version 1 so the binary is independent of the Node.js module ABI.
@@ -86,70 +158,6 @@ handshake message across records. The hostname-check patch matches all
 SubjectAltName DNS entries (including wildcards) and IPv4 IP Address entries,
 so certificates for IP-based access verify correctly. All other CA certificates retain GmSSL's default
 validity limit, and the certificate dates are still checked.
-
-## Node.js API
-
-`request(options)` sends application data through the native GmSSL TLS client and resolves with the decrypted response bytes plus negotiated protocol and cipher-suite names.
-
-```js
-const { request } = require("@lxrwwxp/gmssl-nodejs-https");
-
-async function main() {
-  const result = await request({
-    profile: "tls13",
-    host: "127.0.0.1",
-    port: 8443,
-    serverName: "localhost",
-    caDirectory: "./certs/trusted-roots",
-    data: Buffer.from(
-      "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-      "ascii",
-    ),
-    timeoutMs: 10000,
-  });
-
-  console.log(result.protocol, result.cipherSuite);
-  process.stdout.write(result.data);
-}
-
-main().catch(console.error);
-```
-
-Options:
-
-- `profile`: required; `tlcp`, `tls12`, or `tls13`.
-- `host`: required; a hostname or IPv4 address.
-- `port`: optional; defaults to `443`.
-- `serverName`: optional; SNI and certificate hostname, defaults to `host`.
-- `caCert`: PEM file containing trusted CA certificates. Use this or `caDirectory`.
-- `caDirectory`: directory containing trusted CA `.pem`, `.crt`, or `.cer` files. The directory is scanned recursively; its certificates are combined into a cached bundle under the operating system's temporary directory and reused for requests to the same directory. Duplicate certificates are removed. Root, intermediate, signing, and encryption certificates can all be kept in the directory; GmSSL uses the matching issuer certificates from the bundle while verifying the server chain, including completing a missing intermediate certificate. Call `await clearCaCache()` after changing CA files; it waits for active requests to finish and removes the cache so the next request rebuilds it.
-- `data`: required; non-empty string or `Buffer` to send as TLS application data. For HTTPS, provide a complete HTTP/1.x request.
-- `timeoutMs`: optional; defaults to `10000`, maximum `120000`.
-- `cipherSuite` / `cipherSuites`: optional cipher suite name or array of names to try first, before the remaining suites of the selected profile. Unknown suite names are rejected before connecting.
-
-When neither option is provided, `GMSSL_CA_DIR` is used as the default trusted certificate directory. If both `caCert` and `caDirectory` are set, `request()` throws. Populate the directory only with CA certificates you trust; this option does not download certificates or disable chain and hostname verification.
-
-Use the exported `clearCaCache()` method to remove cached CA bundles, for example during certificate rotation:
-
-```js
-const { clearCaCache } = require("@lxrwwxp/gmssl-nodejs-https");
-await clearCaCache();
-```
-
-```js
-const { request } = require("@lxrwwxp/gmssl-nodejs-https");
-
-const result = await request({
-  profile: "tlcp",
-  host: "example.com",
-  caDirectory: "C:/app/certificates/trusted-roots",
-  data: Buffer.from("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
-});
-```
-
-The addon returns `{ data: Buffer, protocol: string, cipherSuite: string, attemptedCipherSuites: string[] }`. It reads until the peer sends TLS `close_notify` or closes the TCP connection after sending response data, uses a 16 MiB response limit, and rejects truncation before any response data is received. Requests run on Node's async-work queue rather than blocking the JavaScript event loop.
-
-Run the API profile tests with `npm test`.
 
 ## Probing remote TLS support
 
