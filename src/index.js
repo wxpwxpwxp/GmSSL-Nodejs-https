@@ -5,6 +5,7 @@ const { acquireCaBundle, clearCaCache } = require("./ca-certificates");
 const { AxiosError, createAxiosInstance, isAxiosError } = require("./axios");
 const PROFILES = require("./tls-profiles");
 const { RequestDebugger } = require("./request-debugger");
+const supportsConnectionPool = typeof native.clearConnectionPool === "function";
 
 function request(options) {
   let caDirectory;
@@ -20,6 +21,11 @@ function request(options) {
     if (hasCaCert && caDirectory !== undefined) {
       throw new TypeError("Specify either options.caCert or options.caDirectory, not both.");
     }
+    if (options.keepAlive === true && !supportsConnectionPool) {
+      throw new Error(
+        "options.keepAlive requires a native addon with connection pooling support; rebuild the addon.",
+      );
+    }
   }
 
   if (caDirectory !== undefined) {
@@ -27,6 +33,8 @@ function request(options) {
   }
   return native.request(options);
 }
+
+request.supportsConnectionPool = supportsConnectionPool;
 
 async function requestWithCaDirectory(options, caDirectory) {
   const lease = await acquireCaBundle(caDirectory);
@@ -72,6 +80,12 @@ function create(config) {
   return createAxiosInstance(request, config);
 }
 
+function clearConnectionPool() {
+  if (supportsConnectionPool) {
+    native.clearConnectionPool();
+  }
+}
+
 const axios = create();
 
 module.exports = {
@@ -80,6 +94,7 @@ module.exports = {
   RequestDebugger,
   axios,
   clearCaCache,
+  clearConnectionPool,
   create,
   isAxiosError,
   probe,

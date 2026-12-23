@@ -36,6 +36,9 @@ export interface LegacyRequestOptions extends CipherSuiteOptions {
   caDirectory?: string;
   data: string | Uint8Array;
   timeoutMs?: number;
+  keepAlive?: boolean;
+  maxIdleConnections?: number;
+  idleTimeoutMs?: number;
 }
 
 export interface ProbeOptions extends CipherSuiteOptions {
@@ -66,11 +69,24 @@ export interface ProbeResult {
   attempts: ProbeAttempt[];
 }
 
+export interface ConnectionPoolInfo {
+  enabled: boolean;
+  idleConnections: number;
+  activeConnections: number;
+  totalConnections: number;
+  idleConnectionsForKey: number;
+  maxIdleConnections: number;
+  idleTimeoutMs: number;
+}
+
 export interface NativeResponse {
   data: Uint8Array;
   protocol: string;
   cipherSuite: string;
   attemptedCipherSuites: string[];
+  connectionReused: boolean;
+  connectionId: number;
+  connectionPool: ConnectionPoolInfo;
 }
 
 export interface AxiosRequestConfig<D = unknown> extends CipherSuiteOptions {
@@ -97,6 +113,9 @@ export interface AxiosRequestConfig<D = unknown> extends CipherSuiteOptions {
   maxBodyLength?: number;
   maxRedirects?: number;
   decompress?: boolean;
+  keepAlive?: boolean;
+  maxIdleConnections?: number;
+  keepAliveTimeout?: number;
   profile?: TransportProfile;
   port?: number;
   serverName?: string;
@@ -118,6 +137,9 @@ export interface AxiosResponse<T = unknown, D = unknown> {
   protocol: string;
   cipherSuite: string;
   attemptedCipherSuites: string[];
+  connectionReused: boolean;
+  connectionId: number;
+  connectionPool: ConnectionPoolInfo;
 }
 
 export class AxiosError<T = unknown, D = unknown> extends Error {
@@ -231,6 +253,7 @@ export const PROFILES: Readonly<
 export function request(options: LegacyRequestOptions): Promise<NativeResponse>;
 export function probe(options: ProbeOptions): Promise<ProbeResult>;
 export function clearCaCache(): Promise<void>;
+export function clearConnectionPool(): void;
 export const axios: AxiosInstance;
 export function create(config?: AxiosRequestConfig): AxiosInstance;
 export function isAxiosError(error: unknown): error is AxiosError;

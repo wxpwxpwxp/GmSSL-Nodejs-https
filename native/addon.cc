@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -11,10 +12,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef WIN32
@@ -59,6 +62,10 @@ struct ClientOptions {
 struct RequestOptions : ClientOptions {
   std::string profile;
   std::vector<uint8_t> request;
+  std::string request_method;
+  bool keep_alive = false;
+  int max_idle_connections = 8;
+  int idle_timeout_ms = 30000;
 };
 
 struct ProbeOptions : ClientOptions {};
@@ -71,6 +78,15 @@ struct RequestWork {
   std::string protocol;
   std::string cipher_suite;
   std::vector<std::string> attempted_cipher_suites;
+  bool connection_reused = false;
+  uint64_t connection_id = 0;
+  bool pool_enabled = false;
+  size_t pool_idle_connections = 0;
+  size_t pool_active_connections = 0;
+  size_t pool_total_connections = 0;
+  size_t pool_idle_connections_for_key = 0;
+  int pool_max_idle_connections = 0;
+  int pool_idle_timeout_ms = 0;
   std::string error;
 };
 
@@ -363,6 +379,36 @@ bool ReadOptionalInteger(
   return true;
 }
 
+bool ReadOptionalBoolean(
+    napi_env env,
+    napi_value object,
+    const char* name,
+    bool default_value,
+    bool* output) {
+  napi_value value;
+  if (!GetProperty(env, object, name, &value)) {
+    return false;
+  }
+
+  napi_valuetype type;
+  if (napi_typeof(env, value, &type) != napi_ok) {
+    return false;
+  }
+  if (type == napi_undefined) {
+    *output = default_value;
+    return true;
+  }
+  if (type != napi_boolean) {
+    return false;
+  }
+  bool result = false;
+  if (napi_get_value_bool(env, value, &result) != napi_ok) {
+    return false;
+  }
+  *output = result;
+  return true;
+}
+
 bool ReadRequestData(napi_env env, napi_value value, std::vector<uint8_t>* output) {
   bool is_buffer = false;
   if (napi_is_buffer(env, value, &is_buffer) != napi_ok) {
@@ -545,6 +591,157 @@ bool ParseClientOptions(
   return true;
 }
 
+std::string LowerAscii(std::string value) {
+  for (char& character : value) {
+    character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+  }
+  return value;
+}
+
+std::string TrimOws(const std::string& value) {
+  size_t begin = 0;
+  size_t end = value.size();
+  while (begin < end && (value[begin] == ' ' || value[begin] == '\t')) {
+    begin++;
+  }
+  while (end > begin && (value[end - 1] == ' ' || value[end - 1] == '\t')) {
+    end--;
+  }
+  return value.substr(begin, end - begin);
+}
+
+bool IsHttpTokenChar(char character) {
+  const unsigned char byte = static_cast<unsigned char>(character);
+  if (byte <= 0x20 || byte >= 0x7f) {
+    return false;
+  }
+  switch (character) {
+    case '(': case ')': case '<': case '>': case '@': case ',': case ';':
+    case ':': case '\\': case '"': case '/': case '[': case ']': case '?':
+    case '=': case '{': case '}':
+      return false;
+    default:
+      return true;
+  }
+}
+
+bool ParseHeaderBlock(
+    const std::string& block,
+    size_t first_line_end,
+    std::map<std::string, std::string>* headers,
+    std::string* error) {
+  headers->clear();
+  std::string last_name;
+  size_t position = first_line_end + 2;
+  while (position < block.size()) {
+    size_t line_end = block.find("\r\n", position);
+    if (line_end == std::string::npos) {
+      line_end = block.size();
+    }
+    const std::string line = block.substr(position, line_end - position);
+    position = line_end + 2;
+    if (line.empty()) {
+      continue;
+    }
+    if (line[0] == ' ' || line[0] == '\t') {
+      if (last_name.empty()) {
+        *error = "Malformed HTTP header continuation line.";
+        return false;
+      }
+      (*headers)[last_name] += " " + TrimOws(line);
+      continue;
+    }
+    const size_t separator = line.find(':');
+    if (separator == std::string::npos || separator == 0) {
+      *error = "Malformed HTTP header line.";
+      return false;
+    }
+    std::string name = line.substr(0, separator);
+    for (size_t i = 0; i < name.size(); i++) {
+      if (!IsHttpTokenChar(name[i])) {
+        *error = "Malformed HTTP header name.";
+        return false;
+      }
+    }
+    name = LowerAscii(name);
+    const std::string value = TrimOws(line.substr(separator + 1));
+    auto existing = headers->find(name);
+    if (existing == headers->end()) {
+      (*headers)[name] = value;
+    } else {
+      existing->second += ", " + value;
+    }
+    last_name = name;
+  }
+  return true;
+}
+
+bool HeaderHasToken(const std::string& value, const std::string& token) {
+  size_t start = 0;
+  while (start <= value.size()) {
+    const size_t comma = value.find(',', start);
+    const std::string item = LowerAscii(
+        TrimOws(value.substr(start, comma == std::string::npos ? value.size() - start
+                                                               : comma - start)));
+    if (item == token) {
+      return true;
+    }
+    if (comma == std::string::npos) {
+      break;
+    }
+    start = comma + 1;
+  }
+  return false;
+}
+
+bool ParseHttpRequestMethod(const std::vector<uint8_t>& request, std::string* method) {
+  if (request.empty()) {
+    return false;
+  }
+  size_t length = 0;
+  while (length < request.size() &&
+         request[length] != ' ' && request[length] != '\r' && request[length] != '\n') {
+    if (!IsHttpTokenChar(static_cast<char>(request[length]))) {
+      return false;
+    }
+    length++;
+  }
+  if (length == 0 || length >= request.size() || request[length] != ' ') {
+    return false;
+  }
+  std::string value(reinterpret_cast<const char*>(request.data()), length);
+  for (char& character : value) {
+    if (character >= 'a' && character <= 'z') {
+      character = static_cast<char>(character - 'a' + 'A');
+    }
+  }
+  *method = std::move(value);
+  return true;
+}
+
+bool HttpRequestAsksClose(const std::vector<uint8_t>& request) {
+  const std::string text(reinterpret_cast<const char*>(request.data()), request.size());
+  const size_t header_end = text.find("\r\n\r\n");
+  if (header_end == std::string::npos) {
+    return false;
+  }
+  const size_t first_line_end = text.find("\r\n");
+  if (first_line_end == std::string::npos || first_line_end > header_end) {
+    return false;
+  }
+  std::map<std::string, std::string> headers;
+  std::string error;
+  if (!ParseHeaderBlock(
+          text.substr(0, header_end), first_line_end, &headers, &error)) {
+    return false;
+  }
+  const auto connection = headers.find("connection");
+  if (connection == headers.end()) {
+    return false;
+  }
+  return HeaderHasToken(connection->second, "close");
+}
+
 bool ParseOptions(napi_env env, napi_value value, RequestOptions* options, std::string* error) {
   napi_valuetype type;
   if (napi_typeof(env, value, &type) != napi_ok || type != napi_object) {
@@ -571,6 +768,26 @@ bool ParseOptions(napi_env env, napi_value value, RequestOptions* options, std::
   if (!GetProperty(env, value, "data", &property) ||
       !ReadRequestData(env, property, &options->request)) {
     *error = "options.data must be a non-empty string or Buffer no larger than 16 MiB.";
+    return false;
+  }
+
+  if (!ReadOptionalBoolean(env, value, "keepAlive", false, &options->keep_alive)) {
+    *error = "options.keepAlive must be a boolean when provided.";
+    return false;
+  }
+  if (!ReadOptionalInteger(
+          env, value, "maxIdleConnections", 8, 0, 256, &options->max_idle_connections)) {
+    *error = "options.maxIdleConnections must be an integer between 0 and 256.";
+    return false;
+  }
+  if (!ReadOptionalInteger(
+          env, value, "idleTimeoutMs", 30000, 1, 600000, &options->idle_timeout_ms)) {
+    *error = "options.idleTimeoutMs must be an integer between 1 and 600000.";
+    return false;
+  }
+  if (options->keep_alive &&
+      !ParseHttpRequestMethod(options->request, &options->request_method)) {
+    *error = "options.keepAlive requires options.data to start with an HTTP/1.x request line.";
     return false;
   }
 
@@ -1101,8 +1318,760 @@ bool RunRequest(
   return true;
 }
 
-void ExecuteRequest(napi_env, void* data) {
+struct PooledConnection {
+  uint64_t id = 0;
+  TLS_CTX* context = nullptr;
+  TLS_CONNECT* connection = nullptr;
+  bool context_initialized = false;
+  bool connection_initialized = false;
+  tls_socket_t socket = tls_socket_invalid();
+  std::string key;
+  std::string protocol;
+  std::string cipher_suite;
+  std::vector<std::string> attempted_cipher_suites;
+  std::chrono::steady_clock::time_point expires_at;
+
+  PooledConnection() = default;
+  PooledConnection(const PooledConnection&) = delete;
+  PooledConnection& operator=(const PooledConnection&) = delete;
+
+  ~PooledConnection() {
+    Close();
+  }
+
+  void Close() {
+    if (connection_initialized && connection) {
+      tls_cleanup(connection);
+      connection_initialized = false;
+    }
+    if (context_initialized && context) {
+      tls_ctx_cleanup(context);
+      context_initialized = false;
+    }
+    if (tls_socket_is_valid(socket)) {
+      tls_socket_close(socket);
+      socket = tls_socket_invalid();
+    }
+    delete connection;
+    connection = nullptr;
+    delete context;
+    context = nullptr;
+  }
+};
+
+struct ConnectionPool {
+  std::mutex mutex;
+  std::unordered_map<std::string, std::vector<std::unique_ptr<PooledConnection>>> idle;
+  size_t total_idle = 0;
+  size_t active = 0;
+};
+
+constexpr size_t kMaxTotalIdleConnections = 256;
+
+ConnectionPool& GetConnectionPool() {
+  static ConnectionPool* pool = new ConnectionPool();
+  return *pool;
+}
+
+std::atomic<uint64_t> connection_id_sequence{1};
+
+uint64_t NextConnectionId() {
+  return connection_id_sequence.fetch_add(1, std::memory_order_relaxed);
+}
+
+void AppendPoolKeyField(std::string* key, const std::string& value) {
+  key->append(std::to_string(value.size()));
+  key->push_back(':');
+  key->append(value);
+  key->push_back(';');
+}
+
+std::string BuildPoolKey(const RequestOptions& options) {
+  std::string key;
+  AppendPoolKeyField(&key, options.profile);
+  AppendPoolKeyField(&key, options.host);
+  AppendPoolKeyField(&key, std::to_string(options.port));
+  AppendPoolKeyField(&key, options.server_name);
+  AppendPoolKeyField(&key, options.ca_cert);
+  for (const int suite : options.preferred_cipher_suites) {
+    AppendPoolKeyField(&key, std::to_string(suite));
+  }
+  return key;
+}
+
+std::unique_ptr<PooledConnection> AcquirePooledConnection(const std::string& key) {
+  ConnectionPool& pool = GetConnectionPool();
+  std::lock_guard<std::mutex> lock(pool.mutex);
+  auto entry = pool.idle.find(key);
+  if (entry == pool.idle.end()) {
+    return nullptr;
+  }
+  std::vector<std::unique_ptr<PooledConnection>>& connections = entry->second;
+  const auto now = std::chrono::steady_clock::now();
+  for (auto iterator = connections.begin(); iterator != connections.end();) {
+    if ((*iterator)->expires_at <= now) {
+      iterator = connections.erase(iterator);
+      pool.total_idle -= 1;
+    } else {
+      ++iterator;
+    }
+  }
+  if (connections.empty()) {
+    pool.idle.erase(entry);
+    return nullptr;
+  }
+  std::unique_ptr<PooledConnection> connection = std::move(connections.back());
+  connections.pop_back();
+  pool.total_idle -= 1;
+  pool.active += 1;
+  if (connections.empty()) {
+    pool.idle.erase(entry);
+  }
+  return connection;
+}
+
+void ActivatePooledConnection() {
+  ConnectionPool& pool = GetConnectionPool();
+  std::lock_guard<std::mutex> lock(pool.mutex);
+  pool.active += 1;
+}
+
+void ReleasePooledConnection(
+    std::unique_ptr<PooledConnection> connection,
+    int max_idle_connections,
+    int idle_timeout_ms) {
+  if (!connection) {
+    return;
+  }
+  ConnectionPool& pool = GetConnectionPool();
+  {
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    if (pool.active > 0) {
+      pool.active -= 1;
+    }
+    if (max_idle_connections > 0 && idle_timeout_ms > 0 &&
+        pool.total_idle < kMaxTotalIdleConnections) {
+      std::vector<std::unique_ptr<PooledConnection>>& connections =
+          pool.idle[connection->key];
+      if (connections.size() < static_cast<size_t>(max_idle_connections)) {
+        connection->expires_at =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(idle_timeout_ms);
+        connections.push_back(std::move(connection));
+        pool.total_idle += 1;
+      }
+    }
+  }
+}
+
+void DiscardPooledConnection(std::unique_ptr<PooledConnection> connection) {
+  if (!connection) {
+    return;
+  }
+  ConnectionPool& pool = GetConnectionPool();
+  {
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    if (pool.active > 0) {
+      pool.active -= 1;
+    }
+  }
+}
+
+void CapturePoolInfo(const std::string& key, RequestWork* work) {
+  ConnectionPool& pool = GetConnectionPool();
+  std::lock_guard<std::mutex> lock(pool.mutex);
+  work->pool_enabled = work->options.keep_alive;
+  work->pool_idle_connections = pool.total_idle;
+  work->pool_active_connections = pool.active;
+  work->pool_total_connections = pool.total_idle + pool.active;
+  work->pool_max_idle_connections = work->options.max_idle_connections;
+  work->pool_idle_timeout_ms = work->options.idle_timeout_ms;
+  const auto entry = pool.idle.find(key);
+  size_t key_idle = 0;
+  if (entry != pool.idle.end()) {
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& connection : entry->second) {
+      if (connection->expires_at > now) {
+        key_idle += 1;
+      }
+    }
+  }
+  work->pool_idle_connections_for_key = key_idle;
+}
+
+struct PoolConnectionLease {
+  std::unique_ptr<PooledConnection> connection;
+  bool active = false;
+
+  PoolConnectionLease() = default;
+  PoolConnectionLease(const PoolConnectionLease&) = delete;
+  PoolConnectionLease& operator=(const PoolConnectionLease&) = delete;
+
+  ~PoolConnectionLease() {
+    Discard();
+  }
+
+  void Discard() {
+    if (active) {
+      DiscardPooledConnection(std::move(connection));
+      active = false;
+    } else {
+      connection.reset();
+    }
+  }
+
+  void Return(int max_idle_connections, int idle_timeout_ms) {
+    if (active) {
+      ReleasePooledConnection(
+          std::move(connection), max_idle_connections, idle_timeout_ms);
+      active = false;
+    }
+  }
+};
+
+void ClearConnectionPool() {
+  ConnectionPool& pool = GetConnectionPool();
+  std::unordered_map<std::string, std::vector<std::unique_ptr<PooledConnection>>> idle;
+  {
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    idle.swap(pool.idle);
+    pool.total_idle = 0;
+  }
+}
+
+bool EstablishPooledConnection(
+    const RequestOptions& options,
+    const std::chrono::steady_clock::time_point& deadline,
+    std::unique_ptr<PooledConnection>* result,
+    std::vector<std::string>* attempted,
+    std::string* error) {
+  const std::vector<int> cipher_suites =
+      GetCipherSuites(options.profile, options.preferred_cipher_suites);
+  if (cipher_suites.empty()) {
+    *error = "No supported cipher suites are available for the selected profile.";
+    return false;
+  }
+
+  std::vector<std::string> attempt_errors;
+  for (const int cipher_suite : cipher_suites) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      attempt_errors.push_back("Request timed out before the next cipher-suite attempt.");
+      break;
+    }
+    auto candidate = std::make_unique<PooledConnection>();
+    const char* suite_name = tls_cipher_suite_name(cipher_suite);
+    const std::string tried_name = suite_name ? suite_name : "unknown";
+    attempted->push_back(tried_name);
+    candidate->context = new TLS_CTX();
+    candidate->connection = new TLS_CONNECT();
+    bool retry_with_next_suite = false;
+    std::string attempt_error;
+    bool succeeded = false;
+    {
+      StderrCapture capture;
+      capture.Start();
+      succeeded = RunHandshakeAttempt(
+          options,
+          options.profile,
+          cipher_suite,
+          deadline,
+          candidate->context,
+          candidate->connection,
+          &candidate->context_initialized,
+          &candidate->connection_initialized,
+          &candidate->socket,
+          &attempt_error,
+          &retry_with_next_suite);
+      capture.Stop();
+    }
+    if (succeeded) {
+      const char* protocol = tls_protocol_name(candidate->connection->protocol);
+      const char* suite = tls_cipher_suite_name(candidate->connection->cipher_suite);
+      candidate->protocol = protocol ? protocol : options.profile;
+      candidate->cipher_suite = suite ? suite : "unknown";
+      candidate->attempted_cipher_suites = *attempted;
+      *result = std::move(candidate);
+      return true;
+    }
+    attempt_errors.push_back(
+        tried_name + ": " +
+        (attempt_error.empty() ? std::string("GmSSL TLS handshake failed.") : attempt_error));
+    const bool timed_out = std::chrono::steady_clock::now() >= deadline;
+    candidate.reset();
+    if (!retry_with_next_suite || timed_out) {
+      break;
+    }
+  }
+
+  std::string message = "All cipher-suite attempts failed. ";
+  for (size_t i = 0; i < attempt_errors.size(); i++) {
+    if (i > 0) {
+      message += " | ";
+    }
+    message += attempt_errors[i];
+  }
+  *error = std::move(message);
+  return false;
+}
+
+bool OpenNewPooledConnection(
+    const RequestOptions& options,
+    const std::string& key,
+    const std::chrono::steady_clock::time_point& deadline,
+    std::unique_ptr<PooledConnection>* connection,
+    std::vector<std::string>* attempted,
+    std::string* error) {
+  attempted->clear();
+  if (!EstablishPooledConnection(options, deadline, connection, attempted, error)) {
+    return false;
+  }
+  (*connection)->key = key;
+  (*connection)->id = NextConnectionId();
+  return true;
+}
+
+size_t FindHeaderTerminator(const std::vector<uint8_t>& data, size_t start) {
+  if (data.size() < 4 || start > data.size() - 4) {
+    return std::string::npos;
+  }
+  for (size_t i = start; i + 3 < data.size(); i++) {
+    if (data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' &&
+        data[i + 3] == '\n') {
+      return i;
+    }
+  }
+  return std::string::npos;
+}
+
+size_t FindCrlf(const std::vector<uint8_t>& data, size_t start) {
+  if (data.size() < 2 || start > data.size() - 2) {
+    return std::string::npos;
+  }
+  for (size_t i = start; i + 1 < data.size(); i++) {
+    if (data[i] == '\r' && data[i + 1] == '\n') {
+      return i;
+    }
+  }
+  return std::string::npos;
+}
+
+bool ParseResponseHead(
+    const std::vector<uint8_t>& data,
+    size_t offset,
+    size_t header_end,
+    int* version_minor,
+    int* status,
+    std::map<std::string, std::string>* headers,
+    std::string* error) {
+  const std::string block(
+      reinterpret_cast<const char*>(data.data()) + offset,
+      header_end - offset);
+  const size_t first_line_end = block.find("\r\n");
+  if (first_line_end == std::string::npos) {
+    *error = "Malformed HTTP response: status line is incomplete.";
+    return false;
+  }
+  const std::string status_line = block.substr(0, first_line_end);
+  if (status_line.size() < 12 ||
+      status_line.compare(0, 7, "HTTP/1.") != 0 ||
+      (status_line[7] != '0' && status_line[7] != '1') ||
+      status_line[8] != ' ' ||
+      (status_line.size() > 12 && status_line[12] != ' ')) {
+    *error = "Malformed HTTP response status line.";
+    return false;
+  }
+  for (size_t i = 9; i <= 11; i++) {
+    if (status_line[i] < '0' || status_line[i] > '9') {
+      *error = "Malformed HTTP response status line.";
+      return false;
+    }
+  }
+  const int status_code =
+      (status_line[9] - '0') * 100 +
+      (status_line[10] - '0') * 10 +
+      (status_line[11] - '0');
+  if (status_code < 100 || status_code > 599) {
+    *error = "Invalid HTTP response status code.";
+    return false;
+  }
+  if (!ParseHeaderBlock(block, first_line_end, headers, error)) {
+    return false;
+  }
+  *version_minor = status_line[7] - '0';
+  *status = status_code;
+  return true;
+}
+
+bool ParseContentLengthHeader(
+    const std::string& value,
+    size_t* content_length,
+    std::string* error) {
+  bool seen = false;
+  size_t result = 0;
+  size_t start = 0;
+  while (start <= value.size()) {
+    const size_t comma = value.find(',', start);
+    const size_t item_end = comma == std::string::npos ? value.size() : comma;
+    const std::string item = TrimOws(value.substr(start, item_end - start));
+    if (item.empty()) {
+      *error = "Invalid Content-Length in HTTP response.";
+      return false;
+    }
+    unsigned long long parsed = 0;
+    for (const char character : item) {
+      if (character < '0' || character > '9') {
+        *error = "Invalid Content-Length in HTTP response.";
+        return false;
+      }
+      parsed = parsed * 10 + static_cast<unsigned long long>(character - '0');
+      if (parsed > kMaxResponseBytes) {
+        *error = "HTTP response Content-Length exceeds the 16 MiB size limit.";
+        return false;
+      }
+    }
+    if (seen && parsed != result) {
+      *error = "Conflicting Content-Length headers in HTTP response.";
+      return false;
+    }
+    seen = true;
+    result = static_cast<size_t>(parsed);
+    if (comma == std::string::npos) {
+      break;
+    }
+    start = comma + 1;
+  }
+  if (!seen) {
+    *error = "Invalid Content-Length in HTTP response.";
+    return false;
+  }
+  *content_length = result;
+  return true;
+}
+
+enum class ChunkScanResult {
+  kIncomplete,
+  kComplete,
+  kInvalid,
+};
+
+ChunkScanResult ScanChunkedBody(
+    const std::vector<uint8_t>& data,
+    size_t start,
+    size_t* end_offset,
+    std::string* error) {
+  size_t position = start;
+  for (;;) {
+    const size_t line_end = FindCrlf(data, position);
+    if (line_end == std::string::npos) {
+      return ChunkScanResult::kIncomplete;
+    }
+    const std::string line(
+        reinterpret_cast<const char*>(data.data()) + position,
+        line_end - position);
+    const size_t extension = line.find(';');
+    const std::string size_text = TrimOws(
+        line.substr(0, extension == std::string::npos ? line.size() : extension));
+    if (size_text.empty()) {
+      *error = "Invalid chunk size in HTTP response.";
+      return ChunkScanResult::kInvalid;
+    }
+    size_t chunk_size = 0;
+    for (const char character : size_text) {
+      int digit = 0;
+      if (character >= '0' && character <= '9') {
+        digit = character - '0';
+      } else if (character >= 'a' && character <= 'f') {
+        digit = character - 'a' + 10;
+      } else if (character >= 'A' && character <= 'F') {
+        digit = character - 'A' + 10;
+      } else {
+        *error = "Invalid chunk size in HTTP response.";
+        return ChunkScanResult::kInvalid;
+      }
+      if (chunk_size > (kMaxResponseBytes - static_cast<size_t>(digit)) / 16) {
+        *error = "Invalid chunk size in HTTP response.";
+        return ChunkScanResult::kInvalid;
+      }
+      chunk_size = chunk_size * 16 + static_cast<size_t>(digit);
+    }
+    position = line_end + 2;
+    if (chunk_size == 0) {
+      if (position + 2 <= data.size() &&
+          data[position] == '\r' && data[position + 1] == '\n') {
+        *end_offset = position + 2;
+        return ChunkScanResult::kComplete;
+      }
+      const size_t trailer_end = FindHeaderTerminator(data, position);
+      if (trailer_end == std::string::npos) {
+        return ChunkScanResult::kIncomplete;
+      }
+      *end_offset = trailer_end + 4;
+      return ChunkScanResult::kComplete;
+    }
+    if (chunk_size > data.size() - position ||
+        position + chunk_size + 2 > data.size()) {
+      return ChunkScanResult::kIncomplete;
+    }
+    if (data[position + chunk_size] != '\r' ||
+        data[position + chunk_size + 1] != '\n') {
+      *error = "Invalid chunk terminator in HTTP response.";
+      return ChunkScanResult::kInvalid;
+    }
+    position += chunk_size + 2;
+  }
+}
+
+enum class HttpFrameStatus {
+  kIncomplete,
+  kComplete,
+  kCloseDelimited,
+  kError,
+};
+
+HttpFrameStatus AnalyzeHttpResponse(
+    const std::vector<uint8_t>& data,
+    const std::string& method,
+    size_t* end_offset,
+    bool* reusable,
+    std::string* error) {
+  size_t offset = 0;
+  for (;;) {
+    const size_t header_end = FindHeaderTerminator(data, offset);
+    if (header_end == std::string::npos) {
+      return HttpFrameStatus::kIncomplete;
+    }
+    int version_minor = 1;
+    int status = 0;
+    std::map<std::string, std::string> headers;
+    if (!ParseResponseHead(
+            data, offset, header_end, &version_minor, &status, &headers, error)) {
+      return HttpFrameStatus::kError;
+    }
+    const size_t body_start = header_end + 4;
+    if (status >= 100 && status < 200 && status != 101) {
+      offset = body_start;
+      continue;
+    }
+
+    bool keep_alive = false;
+    const auto connection_header = headers.find("connection");
+    if (status != 101) {
+      const bool has_close = connection_header != headers.end() &&
+                             HeaderHasToken(connection_header->second, "close");
+      const bool has_keep_alive = connection_header != headers.end() &&
+                                  HeaderHasToken(connection_header->second, "keep-alive");
+      keep_alive = !has_close && (version_minor == 1 || has_keep_alive);
+    }
+    *reusable = keep_alive;
+
+    if (method == "HEAD" || status == 101 || status == 204 ||
+        status == 205 || status == 304) {
+      *end_offset = body_start;
+      return HttpFrameStatus::kComplete;
+    }
+
+    const auto transfer_encoding = headers.find("transfer-encoding");
+    if (transfer_encoding != headers.end() &&
+        HeaderHasToken(transfer_encoding->second, "chunked")) {
+      size_t chunk_end = 0;
+      const ChunkScanResult scan =
+          ScanChunkedBody(data, body_start, &chunk_end, error);
+      if (scan == ChunkScanResult::kIncomplete) {
+        return HttpFrameStatus::kIncomplete;
+      }
+      if (scan == ChunkScanResult::kInvalid) {
+        return HttpFrameStatus::kError;
+      }
+      *end_offset = chunk_end;
+      return HttpFrameStatus::kComplete;
+    }
+
+    const auto content_length_header = headers.find("content-length");
+    if (content_length_header != headers.end()) {
+      size_t content_length = 0;
+      if (!ParseContentLengthHeader(content_length_header->second, &content_length, error)) {
+        return HttpFrameStatus::kError;
+      }
+      if (body_start > data.size() ||
+          content_length > data.size() - body_start) {
+        return HttpFrameStatus::kIncomplete;
+      }
+      *end_offset = body_start + content_length;
+      return HttpFrameStatus::kComplete;
+    }
+
+    *end_offset = data.size();
+    *reusable = false;
+    return HttpFrameStatus::kCloseDelimited;
+  }
+}
+
+bool ReceiveHttpResponse(
+    TLS_CONNECT* connection,
+    const std::string& method,
+    std::vector<uint8_t>* response,
+    bool* reusable,
+    const std::chrono::steady_clock::time_point& deadline,
+    std::string* error) {
+  *reusable = false;
+  uint8_t buffer[8192];
+
+  auto finish_on_peer_close = [&]() -> bool {
+    if (response->empty()) {
+      *error = "TLS peer closed the connection without sending an HTTP response.";
+      return false;
+    }
+    size_t end_offset = 0;
+    bool frame_reusable = false;
+    std::string parse_error;
+    const HttpFrameStatus status =
+        AnalyzeHttpResponse(*response, method, &end_offset, &frame_reusable, &parse_error);
+    if (status == HttpFrameStatus::kComplete) {
+      response->resize(end_offset);
+      *reusable = false;
+      return true;
+    }
+    if (status == HttpFrameStatus::kCloseDelimited) {
+      *reusable = false;
+      return true;
+    }
+    *error = "TLS peer closed the connection before the HTTP response was complete.";
+    return false;
+  };
+
+  for (;;) {
+    size_t end_offset = 0;
+    bool frame_reusable = false;
+    std::string parse_error;
+    const HttpFrameStatus status =
+        AnalyzeHttpResponse(*response, method, &end_offset, &frame_reusable, &parse_error);
+    if (status == HttpFrameStatus::kComplete) {
+      response->resize(end_offset);
+      *reusable = frame_reusable;
+      return true;
+    }
+    if (status == HttpFrameStatus::kError) {
+      *error = parse_error.empty() ? "Malformed HTTP response." : parse_error;
+      return false;
+    }
+
+    size_t received = 0;
+    const int result = tls_recv(connection, buffer, sizeof(buffer), &received);
+    if (result == 1) {
+      if (received == 0) {
+        continue;
+      }
+      if (received > kMaxResponseBytes - response->size()) {
+        *error = "TLS response exceeds the 16 MiB size limit.";
+        return false;
+      }
+      response->insert(response->end(), buffer, buffer + received);
+      continue;
+    }
+    if (result == 0 || result == TLS_ERROR_TCP_CLOSED) {
+      return finish_on_peer_close();
+    }
+    if (result == TLS_ERROR_RECV_AGAIN) {
+      if (WaitForSocket(connection->sock, SocketInterest::kRead, deadline, error)) {
+        continue;
+      }
+      return false;
+    }
+    if (result == TLS_ERROR_SEND_AGAIN) {
+      if (WaitForSocket(connection->sock, SocketInterest::kWrite, deadline, error)) {
+        continue;
+      }
+      return false;
+    }
+    *error = "GmSSL TLS receive failed (error " + std::to_string(result) + ").";
+    return false;
+  }
+}
+
+void ExecuteKeepAliveRequest(RequestWork* work) {
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(work->options.timeout_ms);
+  const std::string key = BuildPoolKey(work->options);
+  PoolConnectionLease lease;
+  std::unique_ptr<PooledConnection> acquired = AcquirePooledConnection(key);
+  if (acquired) {
+    lease.connection = std::move(acquired);
+    lease.active = true;
+  }
+  bool reused = static_cast<bool>(lease.connection);
+
+  for (int pass = 0; pass < 2; pass++) {
+    if (!lease.connection) {
+      reused = false;
+      work->attempted_cipher_suites.clear();
+      std::unique_ptr<PooledConnection> fresh;
+      std::string open_error;
+      if (!OpenNewPooledConnection(
+              work->options,
+              key,
+              deadline,
+              &fresh,
+              &work->attempted_cipher_suites,
+              &open_error)) {
+        work->error = open_error;
+        CapturePoolInfo(key, work);
+        return;
+      }
+      ActivatePooledConnection();
+      lease.connection = std::move(fresh);
+      lease.active = true;
+    }
+
+    std::string attempt_error;
+    work->response.clear();
+    bool reusable = false;
+    bool ok = SendRequest(
+        lease.connection->connection, work->options.request, deadline, &attempt_error);
+    if (ok) {
+      ok = ReceiveHttpResponse(
+          lease.connection->connection,
+          work->options.request_method,
+          &work->response,
+          &reusable,
+          deadline,
+          &attempt_error);
+    }
+    if (ok) {
+      work->protocol = lease.connection->protocol;
+      work->cipher_suite = lease.connection->cipher_suite;
+      work->attempted_cipher_suites = lease.connection->attempted_cipher_suites;
+      work->connection_reused = reused;
+      work->connection_id = lease.connection->id;
+      const bool poolable = reusable && !HttpRequestAsksClose(work->options.request);
+      if (poolable && work->options.max_idle_connections > 0) {
+        lease.Return(
+            work->options.max_idle_connections,
+            work->options.idle_timeout_ms);
+      } else {
+        lease.Discard();
+      }
+      CapturePoolInfo(key, work);
+      return;
+    }
+
+    const bool was_reused = reused;
+    lease.Discard();
+    if (was_reused && work->response.empty() &&
+        std::chrono::steady_clock::now() < deadline) {
+      work->response.clear();
+      continue;
+    }
+    work->error = attempt_error.empty()
+                      ? "Native TLS keep-alive request failed."
+                      : attempt_error;
+    CapturePoolInfo(key, work);
+    return;
+  }
+}
+
+void ExecuteLegacyRequest(napi_env, void* data) {
   auto* work = static_cast<RequestWork*>(data);
+  work->connection_id = NextConnectionId();
   std::unique_ptr<TLS_CTX> context;
   std::unique_ptr<TLS_CONNECT> connection;
   bool context_initialized = false;
@@ -1189,6 +2158,25 @@ void ExecuteRequest(napi_env, void* data) {
   }
   if (tls_socket_is_valid(socket)) {
     tls_socket_close(socket);
+  }
+  CapturePoolInfo(BuildPoolKey(work->options), work);
+}
+
+void ExecuteRequest(napi_env env, void* data) {
+  auto* work = static_cast<RequestWork*>(data);
+  try {
+    if (!InitializeSocketLibrary(&work->error)) {
+      return;
+    }
+    if (work->options.keep_alive) {
+      ExecuteKeepAliveRequest(work);
+    } else {
+      ExecuteLegacyRequest(env, data);
+    }
+  } catch (const std::exception& exception) {
+    work->error = std::string("Native GmSSL request failed: ") + exception.what();
+  } catch (...) {
+    work->error = "Native GmSSL request failed with an unknown native exception.";
   }
 }
 
@@ -1435,12 +2423,64 @@ void CompleteProbe(napi_env env, napi_status status, void* data) {
   delete work;
 }
 
+napi_value CreateConnectionPoolInfo(napi_env env, const RequestWork& work) {
+  napi_value result;
+  napi_value enabled;
+  napi_value idle_connections;
+  napi_value active_connections;
+  napi_value total_connections;
+  napi_value idle_connections_for_key;
+  napi_value max_idle_connections;
+  napi_value idle_timeout_ms;
+  if (napi_create_object(env, &result) != napi_ok ||
+      napi_get_boolean(env, work.pool_enabled, &enabled) != napi_ok ||
+      napi_create_uint32(
+          env,
+          static_cast<uint32_t>(work.pool_idle_connections),
+          &idle_connections) != napi_ok ||
+      napi_create_uint32(
+          env,
+          static_cast<uint32_t>(work.pool_active_connections),
+          &active_connections) != napi_ok ||
+      napi_create_uint32(
+          env,
+          static_cast<uint32_t>(work.pool_total_connections),
+          &total_connections) != napi_ok ||
+      napi_create_uint32(
+          env,
+          static_cast<uint32_t>(work.pool_idle_connections_for_key),
+          &idle_connections_for_key) != napi_ok ||
+      napi_create_uint32(
+          env,
+          static_cast<uint32_t>(work.pool_max_idle_connections),
+          &max_idle_connections) != napi_ok ||
+      napi_create_uint32(
+          env,
+          static_cast<uint32_t>(work.pool_idle_timeout_ms),
+          &idle_timeout_ms) != napi_ok ||
+      napi_set_named_property(env, result, "enabled", enabled) != napi_ok ||
+      napi_set_named_property(env, result, "idleConnections", idle_connections) != napi_ok ||
+      napi_set_named_property(env, result, "activeConnections", active_connections) != napi_ok ||
+      napi_set_named_property(env, result, "totalConnections", total_connections) != napi_ok ||
+      napi_set_named_property(
+          env, result, "idleConnectionsForKey", idle_connections_for_key) != napi_ok ||
+      napi_set_named_property(
+          env, result, "maxIdleConnections", max_idle_connections) != napi_ok ||
+      napi_set_named_property(env, result, "idleTimeoutMs", idle_timeout_ms) != napi_ok) {
+    return nullptr;
+  }
+  return result;
+}
+
 napi_value CreateResult(napi_env env, const RequestWork& work) {
   napi_value result;
   napi_value response;
   napi_value protocol;
   napi_value cipher_suite;
   napi_value attempted_cipher_suites;
+  napi_value connection_reused;
+  napi_value connection_id;
+  napi_value connection_pool;
   if (napi_create_object(env, &result) != napi_ok ||
       napi_create_array_with_length(
           env, work.attempted_cipher_suites.size(), &attempted_cipher_suites) != napi_ok ||
@@ -1454,11 +2494,22 @@ napi_value CreateResult(napi_env env, const RequestWork& work) {
           env, work.protocol.c_str(), work.protocol.size(), &protocol) != napi_ok ||
       napi_create_string_utf8(
           env, work.cipher_suite.c_str(), work.cipher_suite.size(), &cipher_suite) != napi_ok ||
+      napi_get_boolean(env, work.connection_reused, &connection_reused) != napi_ok ||
+      napi_create_double(
+          env, static_cast<double>(work.connection_id), &connection_id) != napi_ok ||
       napi_set_named_property(env, result, "data", response) != napi_ok ||
       napi_set_named_property(env, result, "protocol", protocol) != napi_ok ||
       napi_set_named_property(env, result, "cipherSuite", cipher_suite) != napi_ok ||
       napi_set_named_property(
-          env, result, "attemptedCipherSuites", attempted_cipher_suites) != napi_ok) {
+          env, result, "attemptedCipherSuites", attempted_cipher_suites) != napi_ok ||
+      napi_set_named_property(
+          env, result, "connectionReused", connection_reused) != napi_ok ||
+      napi_set_named_property(env, result, "connectionId", connection_id) != napi_ok) {
+    return nullptr;
+  }
+  connection_pool = CreateConnectionPoolInfo(env, work);
+  if (!connection_pool ||
+      napi_set_named_property(env, result, "connectionPool", connection_pool) != napi_ok) {
     return nullptr;
   }
   for (size_t i = 0; i < work.attempted_cipher_suites.size(); i++) {
@@ -1577,12 +2628,22 @@ napi_value Probe(napi_env env, napi_callback_info info) {
   return promise;
 }
 
+napi_value ClearPool(napi_env env, napi_callback_info) {
+  ClearConnectionPool();
+  napi_value result;
+  if (napi_get_undefined(env, &result) != napi_ok) {
+    return nullptr;
+  }
+  return result;
+}
+
 napi_value Initialize(napi_env env, napi_value exports) {
   napi_property_descriptor properties[] = {
       {"request", nullptr, Request, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"probe", nullptr, Probe, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"clearConnectionPool", nullptr, ClearPool, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
-  if (napi_define_properties(env, exports, 2, properties) != napi_ok) {
+  if (napi_define_properties(env, exports, 3, properties) != napi_ok) {
     return ThrowError(env, "Unable to initialize the GmSSL TLS addon.");
   }
   return exports;

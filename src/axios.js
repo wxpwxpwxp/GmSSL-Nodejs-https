@@ -5,6 +5,10 @@ const zlib = require("zlib");
 
 const MAX_NATIVE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 10000;
+const DEFAULT_MAX_IDLE_CONNECTIONS = 8;
+const MAX_IDLE_CONNECTIONS = 256;
+const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 30000;
+const MAX_KEEP_ALIVE_TIMEOUT_MS = 600000;
 const HEADER_END = Buffer.from("\r\n\r\n");
 const CRLF = Buffer.from("\r\n");
 const METHOD_NAMES = new Set([
@@ -389,6 +393,35 @@ function buildRequest(config) {
     throw new RangeError(`Request body exceeds maxBodyLength (${maxBodyLength} bytes).`);
   }
 
+  const keepAlive = config.keepAlive === undefined ? true : config.keepAlive;
+  if (typeof keepAlive !== "boolean") {
+    throw new TypeError("Axios keepAlive must be a boolean.");
+  }
+  const maxIdleConnections = config.maxIdleConnections === undefined
+    ? DEFAULT_MAX_IDLE_CONNECTIONS
+    : config.maxIdleConnections;
+  if (
+    !Number.isInteger(maxIdleConnections) ||
+    maxIdleConnections < 0 ||
+    maxIdleConnections > MAX_IDLE_CONNECTIONS
+  ) {
+    throw new TypeError(
+      `maxIdleConnections must be an integer between 0 and ${MAX_IDLE_CONNECTIONS}.`,
+    );
+  }
+  const keepAliveTimeout = config.keepAliveTimeout === undefined
+    ? DEFAULT_KEEP_ALIVE_TIMEOUT_MS
+    : config.keepAliveTimeout;
+  if (
+    !Number.isInteger(keepAliveTimeout) ||
+    keepAliveTimeout < 1 ||
+    keepAliveTimeout > MAX_KEEP_ALIVE_TIMEOUT_MS
+  ) {
+    throw new TypeError(
+      `keepAliveTimeout must be an integer between 1 and ${MAX_KEEP_ALIVE_TIMEOUT_MS} milliseconds.`,
+    );
+  }
+
   const headers = normalizeHeaders(config.headers, method);
   if (!headers.host) {
     headers.host = hostHeader;
@@ -401,7 +434,7 @@ function buildRequest(config) {
       ? "gzip, deflate, br"
       : "gzip, deflate";
   }
-  headers.connection = "close";
+  headers.connection = keepAlive ? "keep-alive" : "close";
   if (serialized.isJson && !headers["content-type"]) {
     headers["content-type"] = "application/json";
   }
@@ -484,6 +517,9 @@ function buildRequest(config) {
     serverName: config.serverName || hostname,
     data: requestData,
     timeoutMs: timeout,
+    keepAlive,
+    maxIdleConnections,
+    idleTimeoutMs: keepAliveTimeout,
   };
   if (config.caCert !== undefined) {
     nativeOptions.caCert = config.caCert;
@@ -744,9 +780,13 @@ function createAxiosInstance(transport, initialDefaults) {
   const initialHeaderObject = initialHeaders === undefined
     ? {}
     : headerObject(initialHeaders);
+  const defaultKeepAlive = !transport || transport.supportsConnectionPool !== false;
   const defaults = {
     profile: "tlcp",
     timeout: DEFAULT_TIMEOUT_MS,
+    keepAlive: defaultKeepAlive,
+    maxIdleConnections: DEFAULT_MAX_IDLE_CONNECTIONS,
+    keepAliveTimeout: DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
     maxContentLength: MAX_NATIVE_BYTES,
     maxBodyLength: MAX_NATIVE_BYTES,
     maxRedirects: 21,
@@ -900,6 +940,22 @@ function createAxiosInstance(transport, initialDefaults) {
       protocol: nativeResponse.protocol,
       cipherSuite: nativeResponse.cipherSuite,
       attemptedCipherSuites: nativeResponse.attemptedCipherSuites,
+      connectionReused: nativeResponse.connectionReused === true,
+      connectionId: typeof nativeResponse.connectionId === "number"
+        ? nativeResponse.connectionId
+        : 0,
+      connectionPool:
+        nativeResponse.connectionPool && typeof nativeResponse.connectionPool === "object"
+          ? { ...nativeResponse.connectionPool }
+          : {
+              enabled: false,
+              idleConnections: 0,
+              activeConnections: 0,
+              totalConnections: 0,
+              idleConnectionsForKey: 0,
+              maxIdleConnections: config.maxIdleConnections,
+              idleTimeoutMs: config.keepAliveTimeout,
+            },
     };
 
     const validateStatus = config.validateStatus;

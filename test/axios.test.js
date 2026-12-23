@@ -154,6 +154,93 @@ test("Axios instances merge defaults and run interceptors in Axios order", async
   assert.notEqual(isolated.interceptors.request, client.interceptors.request);
 });
 
+test("Axios uses HTTP/1.1 keep-alive and forwards pooling settings by default", async () => {
+  let nativeOptions;
+  const poolInfo = {
+    enabled: true,
+    idleConnections: 1,
+    activeConnections: 0,
+    totalConnections: 1,
+    idleConnectionsForKey: 1,
+    maxIdleConnections: 8,
+    idleTimeoutMs: 30000,
+  };
+  const client = createAxiosInstance(async (options) => {
+    nativeOptions = options;
+    return {
+      ...nativeResponse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+      connectionReused: true,
+      connectionId: 42,
+      connectionPool: poolInfo,
+    };
+  });
+
+  const response = await client.get("https://example.test/pooled", {
+    responseType: "text",
+  });
+  assert.equal(response.data, "ok");
+  assert.equal(response.connectionReused, true);
+  assert.equal(response.connectionId, 42);
+  assert.deepEqual(response.connectionPool, poolInfo);
+  const requestText = nativeOptions.data.toString("latin1");
+  assert.match(requestText, /connection: keep-alive\r\n/i);
+  assert.equal(nativeOptions.keepAlive, true);
+  assert.equal(nativeOptions.maxIdleConnections, 8);
+  assert.equal(nativeOptions.idleTimeoutMs, 30000);
+});
+
+test("Axios can disable keep-alive and validates pooling options", async () => {
+  let nativeOptions;
+  const client = createAxiosInstance(async (options) => {
+    nativeOptions = options;
+    return nativeResponse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+  });
+
+  await client.get("https://example.test/close", {
+    keepAlive: false,
+    responseType: "text",
+  });
+  assert.equal(nativeOptions.keepAlive, false);
+  assert.match(nativeOptions.data.toString("latin1"), /connection: close\r\n/i);
+
+  await client.get("https://example.test/custom", {
+    keepAlive: true,
+    maxIdleConnections: 2,
+    keepAliveTimeout: 1500,
+    responseType: "text",
+  });
+  assert.equal(nativeOptions.keepAlive, true);
+  assert.equal(nativeOptions.maxIdleConnections, 2);
+  assert.equal(nativeOptions.idleTimeoutMs, 1500);
+
+  await assert.rejects(
+    client.get("https://example.test/", { keepAlive: "yes" }),
+    /keepAlive must be a boolean/,
+  );
+  await assert.rejects(
+    client.get("https://example.test/", { maxIdleConnections: 300 }),
+    /maxIdleConnections must be an integer/,
+  );
+  await assert.rejects(
+    client.get("https://example.test/", { keepAliveTimeout: 0 }),
+    /keepAliveTimeout must be an integer/,
+  );
+});
+
+test("Axios falls back to connection close when the transport lacks pooling", async () => {
+  let nativeOptions;
+  const transport = async (options) => {
+    nativeOptions = options;
+    return nativeResponse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+  };
+  transport.supportsConnectionPool = false;
+  const client = createAxiosInstance(transport);
+
+  await client.get("https://example.test/", { responseType: "text" });
+  assert.equal(nativeOptions.keepAlive, false);
+  assert.match(nativeOptions.data.toString("latin1"), /connection: close\r\n/i);
+});
+
 test("Axios strips credentials on cross-origin redirects", async () => {
   const requests = [];
   const client = createAxiosInstance(async (options) => {

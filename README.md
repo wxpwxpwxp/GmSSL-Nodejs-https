@@ -8,7 +8,7 @@ This project exposes an asynchronous Node.js client API backed by the GmSSL C TL
 | `tls12` | TLS 1.2 | `TLS_ECC_SM4_GCM_SM3` (`E0 53`), `TLS_ECC_SM4_CBC_SM3` (`E0 13`), `TLS_ECDHE_SM4_GCM_SM3` (`E0 51`), `TLS_ECDHE_SM4_CBC_SM3` (`E0 11`) |
 | `tls13` | TLS 1.3 | `TLS_ECC_SM4_GCM_SM3` (`E0 53`), `TLS_ECC_SM4_CBC_SM3` (`E0 13`), `TLS_SM4_GCM_SM3` (`00 C6`), `TLS_SM4_CCM_SM3` (`00 C7`) |
 
-For each request, the client tries the compatible suites for the selected profile in order, opening a fresh TLS connection for each handshake attempt. It stops at the first successful handshake and sends the HTTP request only once, after negotiation, so a failed handshake cannot replay the application request. TLS 1.2 tries the ECC suites (GCM then CBC) for servers using the SM2 dual-certificate key-transport handshake, then falls back to the ECDHE SM4 suites (GCM then CBC). TLCP ECDHE suites are included; GmSSL may reject their local initialization when the client has no signing/encryption certificate pair, after which the request proceeds to the next candidate. TLS 1.3 also tries ECC SM4 GCM/CBC compatibility suites before the native TLS 1.3 SM4 suites. Both SM2 key exchange and SM2 signature algorithms are offered. The negotiated suite is returned as `response.cipherSuite`, and the tried suites as `response.attemptedCipherSuites`. The client requires trusted CA certificates and verifies the peer certificate against `serverName` (which defaults to `host`); certificate verification cannot be disabled through this API. Users can optionally set `cipherSuite` or `cipherSuites` to prioritize specific cipher suites; the specified suites are tried first, then the remaining suites for the selected profile are tried in order.
+For each new connection, the client tries the compatible suites for the selected profile in order, opening a fresh TLS connection for each handshake attempt. It stops at the first successful handshake and sends the HTTP request only once, after negotiation, so a failed handshake cannot replay the application request. By default the legacy `request()` API closes the connection after each response. When `keepAlive` is enabled, the native addon maintains an idle pool keyed by profile, host, port, `serverName`, CA file, and cipher-suite preferences; it reuses pooled HTTP/1.1 connections, reads exactly one self-delimited HTTP response (Content-Length, chunked, or bodyless), returns the connection to the pool when the server permits reuse, and retries once on a fresh connection if a reused connection was closed while idle. TLS 1.2 tries the ECC suites (GCM then CBC) for servers using the SM2 dual-certificate key-transport handshake, then falls back to the ECDHE SM4 suites (GCM then CBC). TLCP ECDHE suites are included; GmSSL may reject their local initialization when the client has no signing/encryption certificate pair, after which the request proceeds to the next candidate. TLS 1.3 also tries ECC SM4 GCM/CBC compatibility suites before the native TLS 1.3 SM4 suites. Both SM2 key exchange and SM2 signature algorithms are offered. The negotiated suite is returned as `response.cipherSuite`, and the tried suites as `response.attemptedCipherSuites`. The client requires trusted CA certificates and verifies the peer certificate against `serverName` (which defaults to `host`); certificate verification cannot be disabled through this API. Users can optionally set `cipherSuite` or `cipherSuites` to prioritize specific cipher suites; the specified suites are tried first, then the remaining suites for the selected profile are tried in order.
 
 ## Installation
 
@@ -57,6 +57,9 @@ Options:
 - `data`: required; non-empty string or `Buffer` to send as TLS application data. For HTTPS, provide a complete HTTP/1.x request.
 - `timeoutMs`: optional; defaults to `10000`, maximum `120000`.
 - `cipherSuite` / `cipherSuites`: optional cipher suite name or array of names to try first, before the remaining suites of the selected profile. Unknown suite names are rejected before connecting.
+- `keepAlive`: optional boolean, default `false`. When `true`, `data` must start with an HTTP/1.x request line and the response must be self-delimited (Content-Length, chunked, or bodyless); the connection is pooled and reused for matching requests.
+- `maxIdleConnections`: optional integer, default `8`, range `0`-`256`; maximum idle pooled connections per origin/configuration key.
+- `idleTimeoutMs`: optional integer, default `30000`, range `1`-`600000`; idle pooled connections older than this are closed.
 
 When neither option is provided, `GMSSL_CA_DIR` is used as the default trusted certificate directory. If both `caCert` and `caDirectory` are set, `request()` throws. Populate the directory only with CA certificates you trust; this option does not download certificates or disable chain and hostname verification.
 
@@ -78,7 +81,7 @@ const result = await request({
 });
 ```
 
-The addon returns `{ data: Buffer, protocol: string, cipherSuite: string, attemptedCipherSuites: string[] }`. It reads until the peer sends TLS `close_notify` or closes the TCP connection after sending response data, uses a 16 MiB response limit, and rejects truncation before any response data is received. Requests run on Node's async-work queue rather than blocking the JavaScript event loop.
+The addon returns `{ data: Buffer, protocol: string, cipherSuite: string, attemptedCipherSuites: string[], connectionReused: boolean, connectionId: number, connectionPool: { enabled, idleConnections, activeConnections, totalConnections, idleConnectionsForKey, maxIdleConnections, idleTimeoutMs } }`. `connectionId` identifies the TLS connection that served the request and stays the same across reused requests; `connectionPool` reports the pool snapshot at completion. Without `keepAlive`, it reads until the peer sends TLS `close_notify` or closes the TCP connection after sending response data. With `keepAlive`, it reads exactly one HTTP response and keeps the TLS connection for reuse. It uses a 16 MiB response limit, and requests run on Node's async-work queue rather than blocking the JavaScript event loop. Call `clearConnectionPool()` to close and discard all idle pooled connections immediately.
 
 Run the API profile tests with `npm test`.
 
@@ -236,6 +239,21 @@ bodies, Basic auth, timeouts, JSON/text/array-buffer responses, status
 validation, HTTPS redirects, decompression, instances, and request/response
 interceptors. `axios` defaults to TLCP, a 10-second timeout, and a 16 MiB body
 limit; the timeout range is 1-120 seconds.
+
+The Axios-like client uses HTTP/1.1 keep-alive with the native connection pool
+by default and sends `Connection: keep-alive`. Configure pooling with
+`keepAlive` (default `true`), `maxIdleConnections` (default `8`, per origin,
+range `0`-`256`), and `keepAliveTimeout` (default `30000` ms, range
+`1`-`600000`). Set `keepAlive: false` to send `Connection: close` and open a
+fresh connection per request. Responses expose `connectionReused` to indicate
+whether an existing pooled TLS connection handled the request, `connectionId`
+for the TLS connection that served it, and `connectionPool` with the pool
+snapshot (`enabled`, `idleConnections`, `activeConnections`,
+`totalConnections`, `idleConnectionsForKey`, `maxIdleConnections`,
+`idleTimeoutMs`). Call `clearConnectionPool()` to close idle pooled
+connections. When the loaded native addon was built without pooling support,
+the client falls back to `Connection: close` unless `keepAlive: true` is
+explicitly requested.
 
 Responses contain Axios-style `data`, `status`, `statusText`, `headers`,
 `config`, and `request` fields, with the negotiated `protocol` and `cipherSuite`
